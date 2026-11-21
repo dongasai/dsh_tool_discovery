@@ -1,10 +1,18 @@
 {
   "name": "@dongasai/dsh-tool-discovery",
   "version": "0.2.0",
-  "private": true,
   "license": "MIT",
   "type": "module",
   "description": "Progressive tool discovery: a per-workspace policy decides which tools the model sees, which stay behind a one-line index, and which are blocked; tool_discovery loads a discovered tool on demand.",
+  "author": "dongasai",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dongasai/dsh_tool_discovery.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "icon": "./icon.svg",
   "exports": {
     ".": "./index.js",
