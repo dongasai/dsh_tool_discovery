@@ -1,0 +1,150 @@
+[根目录](../AGENTS.md) > **probe**
+
+# AGENTS.md — probe（探针）
+
+## 变更记录 (Changelog)
+
+| 时间 | 变更 | 说明 |
+| --- | --- | --- |
+| 2026-11-12T23:18:32+08:00 | 初始化 | 由 `init-architect` 技能扫描生成，模块覆盖 3/3 文件 |
+| 2026-11-14T01:23:07+08:00 | 新增 `client.mjs` | 浏览器半边 UI 探针（最小 React 桩，38 项断言）；补用例段 14/15 说明；文件覆盖 3/4 → 4/4 |
+| 2026-11-14T17:55:00+08:00 | 悬停底色可见性断言 | 38 → 48 项：① 悬停样式必须引用 `--dsw-alias-interactive-bg-*`，且不许出现 `--dsw-alias-bg-layer`；② 从主题包真 CSS（`DSH_THEME_CSS_PATH` / profile resolve / 本仓 node_modules 三路探测）解析 token 实色，断言浅色下悬停色 ≠ 面板底色、且不是纯白——这条直接钉住「浅色主题下 `bg-layer-2` = 纯白 = 悬停看不见」的历史 bug；③ 分组计数药丸底色必须与分组头常态底不同色（原两者同用 `bg-module-platform`，数字糊在分组头里看不见）。为此把 token 抽取正则从「只收 `--dsw-alias-*`」放宽到「收 `--dsw-*`」——`alias` 大量是 `var(--dsw-static-*)` 的别名，只收 alias 会让 `resolveToken` 在第二跳断掉而假失败 |
+| 2026-11-21T11:30:24+08:00 | 分组头提示 + 顶部折叠按钮 + 可发现配色断言 | `client.mjs` 48 → 85 项（+37）：三组各挂一枚状态药丸（「全部默认可用 / 全部可发现 / 全部屏蔽」）、tooltip 带组大小与档位、三种语义色 token；行内开关改成混档后提示消失、改回一致后恢复、整组快捷设档实时更新、全局面板同样渲染。前 16 项覆盖状态提示/混档/实时更新/全局面板；后 21 项钉住分组头「本工作区 N」（计数、tooltip、强调色、全局面板不挂）、「全部可发现」深灰底白字（token 名 + 从真主题 CSS 解析亮度：浅色底色 <100、文字 >200）以及顶部「全部收起 / 全部展开」：默认文案、全收起后所有分组头 `aria-expanded=false` 且无工具行、按钮翻转、全展开后恢复四行、只收起一个分组时不误判为全展开、全局面板同样有按钮。五条变异验证均被抓住：提示计算恒 `undefined`、混档判定改 `false`、去掉分组来源提示、改错可发现底色 token、折叠状态误判为全收起 |
+| 2026-11-18T12:10:00+08:00 | 新增用例段 17（面板工具全集作用域） | 143 项（+12）：桩 `schemas(agent)` 支持 `agent.scopedTools`，用来模拟「项目 MCP 只挂在某个会话作用域上」。断言带 `sessionId`/`workspacePath` 的工作区视图**只并同一工作区**的活 agent（正反两向都不泄漏 emlog ↔ Bevy 的会话作用域工具）、显式 `workspacePath` 与按 `sessionId` 结论一致、不带参数的全局面板仍是全部活 agent 的并集、不在 `agents.list()` 里的会话按 `sessionId` 也并进来。两条变异验证：删掉 `scoped` 过滤 → 泄漏断言失败；删掉显式 agent 兜底 → list 滞后断言失败 |
+
+---
+
+## 模块职责
+
+本仓库的**唯一测试层**。给 Host 半边（`../index.js`）造一个贴近 Cordis 最小面的桩 ctx，
+让三档策略、索引段落、`tool_discovery`、屏蔽 guard、两条面板路由、供应商分组、步级准入闸
+全部能在**真文件系统**上跑起来，不依赖真实宿主进程。
+
+另有两个**确定性核查脚本**：
+
+- `client.mjs`：给 `client.js` 造一个最小 React 桩，把面板的文案、来源角标、悬停高亮、
+  钉死行只读、分组档位一致提示、分组来源提示、可发现档配色与顶部折叠按钮变成可回归断言（真 React 装不上——profile 里没有 `react`）；
+- `universe.mjs`：用真实工具名快照模拟「所有插件都先于本插件注册」的最坏情形，
+  打印面板会看到的供应商分组，看哪些工具还落「其他」。
+
+## 入口与启动
+
+```bash
+node probe/probe.mjs      # Host 半边主探针，143 项断言，末尾打印 "probe: 143 项全部通过"
+node probe/client.mjs     # 浏览器半边探针，85 项断言，末尾打印 "client probe: 85 项全部通过"
+node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他」残留
+```
+
+无参数、无环境变量要求（`probe.mjs` 自己把 `process.env.DSH_HOME` 指向 `probe/.tmp/home`）。
+无第三方依赖（仅 Node 内置 `assert` / `fs` / `path` / `url`）。`client.mjs` 也不需要 `react`——它自带最小桩。
+
+## 对外接口
+
+模块本身不作为库被外部调用，三个脚本都是「直接执行」。内部可复用的构造：
+
+| 符号 | 位置 | 用途 |
+| --- | --- | --- |
+| `makeCtx(options)` | `probe.mjs` | 桩上下文：`tools` Map、guards、sections、listeners、routes；`options.stepAdmission` 决定是否挂 `tools.resolve`；桩 `schemas(agent)` 会并上 `agent.scopedTools`（模拟会话作用域挂载的项目 MCP） |
+| `boot(options)` | `probe.mjs` | `makeCtx` + `apply(ctx, { indexBudgetChars: 2000, summaryChars: 40 })` |
+| `assemble(ctx, agent, schemas)` | `probe.mjs` | 手跑 `system-prompt/assemble` 瀑布链 |
+| `stepDeclarations(ctx, agent)` | `probe.mjs` | **模拟宿主 0.2.2 preStep**：先 assemble，再取 `tools.resolve().view(agent)` 的键 |
+| `emit(ctx, event, payload)` | `probe.mjs` | 触发 `agent/created` / `agent/disposed` |
+| `schemasOf(ctx)` | `probe.mjs` | 桩注册表的模型侧 schema 表（`schemas(undefined)`） |
+| `callRoute(route, method, url, body)` | `probe.mjs` | 打桩 HTTP 路由（async iterator 请求体 + 假 res） |
+| `check(ok, label)` | `probe.mjs` | `assert.ok` + 计数 |
+| `ctx.inject(deps, callback)` | `probe.mjs` | 桩的可选依赖注入：仅当 `options[dep]` 存在才回调，async 回调收进 `__.injects` 由 `settleInjects(ctx)` 等待 |
+| `settleInjects(ctx)` | `probe.mjs` | `Promise.all(ctx.__.injects)`，让 async 注入回调落地 |
+| `makeProjectionService()` / `makeSession(cwd)` | `probe.mjs` 用例 13 | 最小 session-projection 桩与可 append 事件的桩会话 |
+| `makeCtx(tools)` / `universe()` | `universe.mjs` | 只给面板路由的最小上下文 / 快照+缺省内核工具去重 |
+
+## 测试覆盖（`probe.mjs` 的 17 个用例段）
+
+| # | 段 | 覆盖点 |
+| --- | --- | --- |
+| 1 | 默认档过滤 | 默认档保留、`tool_discovery` 恒保留、可发现档被删、插件工具进可发现档 |
+| 2 | 索引段落 | 注册了 `tool-discovery:index`、一句话摘要、含插件工具、带 `<available-tools-index>` 标签头 |
+| 3 | `tool_discovery` 检索与激活 | 名字片段命中、中文意图命中（按说明）、激活回执、激活后进声明、激活只作用于本会话、未命中 `Not found` |
+| 4 | 屏蔽闸 | 工作区屏蔽摘掉默认档工具、guard 拒/放、屏蔽不进索引 |
+| 5 | 工作区覆盖默认档 | 工作区 `default` 把工具提为默认 |
+| 6 | 全局文件覆盖插件配置 | `global.json` 的 `defaultTools`/`blockedTools` 生效、保留名不受屏蔽、guard 同步 |
+| 7 | 索引预算截断 | 预算不够给「还有 N 个未列出」、极小时退成「列不下」计数提示（不静默丢弃） |
+| 8 | 面板路由 | 两条路由注册、数据路由可用并带工作区列表、写入落盘内容正确、非法 scope 400 |
+| 9 | 无 agent 全局视图 | `workspacePath === null` |
+| 10 | 来源自动感知 | `tool-*`→内核、约定表优先、MCP 按服务器、未捕获→其他、内核集合兜底、**先注册后挂钩**的 gitea/qb_/teams/web-search-free 防回归 |
+| 11 | 步级准入闸（0.2.2） | 放行默认档、挡可发现、只放默认+保留名（`length === 3`）、注册表不收窄、激活后下一步进声明、跨会话隔离 |
+| 12 | 准入闸 × 屏蔽 / 子代理 / 降级 | 屏蔽的默认档不进声明、`agent/created` 首步前即收窄、`dispose` 后失败开放、面板报 `installed:true`、全新会话首次 `resolve` 即收窄、老宿主退回瀑布且报 `installed:false` |
+| 13 | 激活持久化（session projection） | 有成对断言：`sessionProjections` 在场时 `inject` 回调执行并注册 unit、激活输出带全量 `activated`、`presentationMeta` 打标签且查询类调用投影空名单、fold 从 `tool/result.meta` 还原、无关事件返回同引用、**新进程（内存空）靠日志 fold 仍让工具进声明**、无服务时 `inject` 挂起且退回纯内存 |
+| 14 | `tool_discovery` 钉死默认档 | 全局 / 工作区 / 插件配置三处 blocked 都压不住、面板数据面与落盘一致、索引工具行不列它 |
+| 15 | 档位来源角标（origin） | 全局 / 本工作区 / 固定 / 会话 / none 五种来源各一条，并验证 origin 与 bucket 逐条自洽 |
+| 16 | 名单新鲜度（默认可用的真含义） | 「策略晚落盘」：`agent/created` 之后才写工作区策略，下一次 `resolve` 就按新策略算（不吃旧名单）；「注册晚到」：`resolve` 之后才注册的工具，在**同一个** toolSet 的 `view()` 里就可见；`tools/change` 要刷新到 `agents.list()` 里的每个 agent；`list()` 抛异常时失败开放；`dispose` 过的 agent 不因 `tools/change` 被重新收窄 |
+| 17 | 面板工具全集作用域 | 工作区视图只并同工作区的活 agent（跨工作区会话作用域工具双向不泄漏）、显式 `workspacePath` 同结论、全局面板仍并全部活 agent、`list()` 滞后的会话按 `sessionId` 也并进来 |
+
+`probe.mjs` 的 `TOOLS` 假表：`read` / `bash` / `web_search` / `mcp__mail__send` / `danger_tool`。
+
+## 关键依赖与配置
+
+| 文件 | 作用 |
+| --- | --- |
+| `probe/universe-tools.json` | 真实工具名快照（109 个，取自会话 `<available-tools-index>` 与各插件源码核实过的注册名）。新增插件工具时往这里补名字 |
+| `probe/.tmp/` | 每次运行前 `rmSync` 清空并重建；`DSH_HOME` 指向 `probe/.tmp/home`；已在 `.gitignore` |
+
+`universe.mjs` 的 `universe()` 会把快照与 12 个缺省内核工具合并去重，避免快照漏项。
+
+## 数据模型
+
+无持久数据。运行期只写 `probe/.tmp/` 下的：
+
+- `home/tool-discovery/global.json`（用例 6 写、用例 7 删）
+- `ws-block/.dsh/tool-policy.json`、`ws-default/.dsh/tool-policy.json`、`ws-step-block/.dsh/tool-policy.json`
+- `ws-route/.dsh/tool-policy.json`（用例 8 由路由写入）
+
+激活持久化用例（13）**不写磁盘**：projection 状态存在桩会话的事件数组里，随进程消失——
+真实环境由宿主把 `tool/result.meta` 落进会话日志。
+
+## 常见问题 (FAQ)
+
+### 探针绿但线上某工具还是不可见
+
+桩 ctx 是简化面。线上还有第二个准入闸（`dsh-tool-activator` 也包 `ToolsService.resolve`），
+叠加后模型侧收敛为**交集**（不是「先装的赢」）；桩里只有一个插件，测不到这层叠加。
+完整机制与本机现状见根 `AGENTS.md` 的 FAQ 与 [`../docs/vs-tool-activator.md`](../docs/vs-tool-activator.md)。
+
+### 改悬停/配色类样式时，为什么探针能测到「看不见」
+
+桩不渲染真实 DOM，但 `client.mjs` 会读**主题包的真实 CSS** 把 token 解析成实色：
+浅色主题下 `--dsw-alias-bg-layer-1/2/3` 全是 `rgb(255,255,255)`，与面板底色相同——
+写成悬停底色等于没画（2026-11-14 用户报「悬停无效果」的根因）。
+所以样式相关断言是「token 族 + 实色对比」两条，而不是只看 style 对象里有没有 background。
+
+> 抽 token 时正则要覆盖 `--dsw-*` 全族，不能只收 `--dsw-alias-*`：大量 alias 的值是
+> `var(--dsw-static-*)` 别名，只收 alias 会让递归解析在第二跳拿到 `undefined`，断言假失败。
+
+### 改了 `client.js` 之后跑什么
+
+`node probe/client.mjs`。它用最小 React 桩（`useState` setter 同步落值）渲染面板，
+断言三档文案、来源角标（含全局面板不挂）、悬停事件接线与样式切换、钉死行只读、分组档位一致提示（含混档消失与实时更新）、分组来源提示、可发现档深灰底白字（真主题实色亮度）、顶部全部收起/展开按钮的状态翻转与行渲染。
+
+桩不跑真实 DOM，所以**视觉层**（底色深浅、`.12s` 过渡、sticky 分组头）仍只能 GUI 肉眼验。
+
+### 改了 `VENDOR_RULES` 之后要看哪个
+
+跑 `node probe/universe.mjs` 看「其他」组是否收敛；再在 `probe.mjs` 用例 10 补一条防回归断言
+（这个用例段专门防「同一供应商被拆组」与「不同供应商被混组」两类历史 bug）。
+
+### 桩里的 `tools.resolve` 为什么要有 `scope !== agent → 空 Map`
+
+照抄宿主语义：`toolSet.view(scope)` 只有在 `scope === agent` 且未 dispose 时才返回内容。
+不这么写，`stepDeclarations` 就测不出真实漏入口，用例 11/12 会假绿。
+
+### 为什么用例 7 要先删 `global.json`
+
+用例 6 写进去的全局文件会覆盖后续 `apply()` 的 `indexBudgetChars`，不删会让预算截断断言失真。
+用例段之间的文件依赖是显式的，改顺序时必须看这些 `rmSync`/`writeFileSync`。
+
+## 相关文件清单
+
+- `probe/probe.mjs` — Host 半边主探针（979 行，143 项断言，17 个用例段）
+- `probe/client.mjs` — 浏览器半边探针（最小 React 桩，514 行 / 85 项断言）
+- `probe/universe.mjs` — 工具全集分组模拟（86 行）
+- `probe/universe-tools.json` — 工具名快照（109 项）
+- `probe/.tmp/` — 运行期临时产物（忽略，不提交）

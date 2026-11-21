@@ -46,7 +46,7 @@ function universe() {
   const listed = JSON.parse(readFileSync(join(here, 'universe-tools.json'), 'utf8'))
   const defaults = [
     'read', 'write', 'edit', 'glob', 'grep', 'bash', 'todo_write',
-    'ask_user_question', 'skill', 'present', 'read_image', 'tool_find',
+    'ask_user_question', 'skill', 'present', 'read_image', 'tool_discovery',
   ]
   return [...new Set([...defaults, ...listed])]
 }

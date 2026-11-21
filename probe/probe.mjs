@@ -50,6 +50,8 @@ function makeCtx(options = {}) {
   const sections = []
   const listeners = []
   const routes = new Map()
+  /** `ctx.inject` 回调产生的 promise（用例用 settleInjects 等待）。 */
+  const injects = []
   const ctx = {
     effect(fn) { const disposer = fn(); return typeof disposer === 'function' ? disposer : () => {} },
     on(event, handler) { listeners.push({ event, handler }); return () => {} },
@@ -59,8 +61,11 @@ function makeCtx(options = {}) {
       register(definition) { tools.set(definition.name, definition); return () => {} },
       guard(fn) { guards.push(fn); return () => {} },
       schemas(agent) {
-        void agent
-        return [...tools.values()].map((tool) => ({
+        // 全局注册表 + 该 agent 作用域上额外挂的工具。后者用来模拟「项目 MCP 只挂在
+        // 自己的会话作用域上」——面板工具全集的作用域断言全靠这一层。
+        const scoped = Array.isArray(agent?.scopedTools) ? agent.scopedTools : []
+        const all = [...tools.values(), ...scoped]
+        return all.map((tool) => ({
           name: tool.name,
           description: tool.description,
           parameters: tool.parameters ?? { type: 'object', properties: {} },
@@ -90,12 +95,35 @@ function makeCtx(options = {}) {
       section(section) { sections.push(section); return () => {} },
       getSectionOrder() { return 5000 },
     },
-    agents: { get(sessionId) { return options.agents?.get(sessionId) } },
+    agents: {
+      get(sessionId) { return options.agents?.get(sessionId) },
+      list() { return options.agentList ?? [] },
+    },
     webServer: { register(route) { routes.set(route.path, route); return () => {} } },
     connection: { requestRejection() { return undefined } },
     workspaceRegistry: { list() { return options.workspaces ?? [] } },
+    /**
+     * `ctx.inject(deps, callback)` 的桩：只有当被请求的服务存在时才回调。
+     * 这正是 Cordis 的语义——服务缺席时该 fiber 挂在 pending，永不执行。
+     * 探针靠它覆盖「有/无 sessionProjections」两条路径。
+     *
+     * 回调可能是 async（注册需 await），把返回的 thenable 收进 `__.injects`，
+     * 用例用 `await settleInjects(ctx)` 等它落地。
+     * @param deps - 依赖名数组。
+     * @param callback - 服务齐备时执行的插件函数。
+     * @returns 无。
+     */
+    inject(deps, callback) {
+      for (const dep of deps) {
+        if (options[dep] === undefined) return
+      }
+      const returned = callback(ctx)
+      if (returned !== undefined && typeof returned?.then === 'function') injects.push(returned)
+    },
+    // 宿主有 sessionProjections 时才挂上（模拟真实服务）
+    ...options.sessionProjections === undefined ? {} : { sessionProjections: options.sessionProjections },
     // 探针内部用的反射面
-    __: { tools, guards, sections, listeners, routes },
+    __: { tools, guards, sections, listeners, routes, injects },
   }
   // 让插件里 ctx.tools.schemas(agent) 的 agent 带 cwd：桩 agent 直接挂在对象上
   return ctx
@@ -170,7 +198,7 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   const agent = { id: 's1', session: { header: { cwd: join(tmp, 'ws-none') } } }
   const kept = (await assemble(ctx, agent, schemasOf(ctx))).map((tool) => tool.name)
   check(kept.includes('read') && kept.includes('bash'), '默认档保留')
-  check(kept.includes('tool_find'), 'tool_find 永远保留')
+  check(kept.includes('tool_discovery'), 'tool_discovery 永远保留')
   check(!kept.includes('web_search'), '可发现档从声明里删掉')
   check(!kept.includes('mcp__mail__send'), '未配置的插件工具也进可发现档')
 }
@@ -188,12 +216,12 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   check(text.startsWith('<available-tools-index>'), '索引带标签头')
 }
 
-// ---------------------------------------------------------------- 3. tool_find 检索与激活
+// ---------------------------------------------------------------- 3. tool_discovery 检索与激活
 {
   const ctx = boot()
   const agent = { id: 's2', session: { header: { cwd: join(tmp, 'ws-none') } } }
-  const tool = ctx.__.tools.get('tool_find')
-  check(tool !== undefined, '注册了 tool_find')
+  const tool = ctx.__.tools.get('tool_discovery')
+  check(tool !== undefined, '注册了 tool_discovery')
 
   const found = await tool.execute({ query: 'mail' }, { agent })
   check(found.text.includes('mcp__mail__send'), '按名字片段命中')
@@ -249,7 +277,7 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   const home = join(tmp, 'home')
   mkdirSync(join(home, 'tool-discovery'), { recursive: true })
   writeFileSync(join(home, 'tool-discovery', 'global.json'), JSON.stringify({
-    defaultTools: ['bash', 'tool_find'],
+    defaultTools: ['bash', 'tool_discovery'],
     blockedTools: ['read'],
     indexBudgetChars: 300,
     summaryChars: 30,
@@ -259,7 +287,7 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   const kept = (await assemble(ctx, agent, schemasOf(ctx))).map((item) => item.name)
   check(kept.includes('bash'), '全局文件里的默认档生效')
   check(!kept.includes('read'), '全局文件里的屏蔽生效')
-  check(kept.includes('tool_find'), 'tool_find 不受屏蔽影响（保留名）')
+  check(kept.includes('tool_discovery'), 'tool_discovery 不受屏蔽影响（保留名）')
   check(ctx.__.guards[0]({ name: 'read', agent }) !== undefined, '全局屏蔽也过 guard')
 }
 
@@ -450,7 +478,7 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   const declared = await stepDeclarations(ctx, agent)
   check(declared.includes('read'), '准入闸放行默认档工具')
   check(declared.includes('bash'), '准入闸放行默认档工具（bash）')
-  check(declared.includes('tool_find'), '准入闸保留 tool_find')
+  check(declared.includes('tool_discovery'), '准入闸保留 tool_discovery')
   check(!declared.includes('web_search'), '准入闸挡住可发现档工具（0.2.2 上旧瀑布过滤无效，这里才是真过滤）')
   check(!declared.includes('mcp__mail__send'), '准入闸挡住插件工具')
   check(declared.length === 3, '准入闸只放默认档 + 保留名')
@@ -461,7 +489,7 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   check(registry.length === ctx.__.tools.size, '注册表条数与注册总数一致')
 
   // 激活：同一轮就刷新准入名单，下一步进声明。
-  const tool = ctx.__.tools.get('tool_find')
+  const tool = ctx.__.tools.get('tool_discovery')
   const activated = await tool.execute({ name: 'web_search', activate: true }, { agent })
   check(activated.text.startsWith('Successfully activated tools: web_search'), '激活回执')
   const afterActivate = await stepDeclarations(ctx, agent)
@@ -519,6 +547,407 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   check(!oldDeclared.includes('web_search'), '老宿主（无 resolve）仍靠瀑布过滤生效')
   const oldData = await callRoute(old.__.routes.get('/tool-discovery/data'), 'GET', '/tool-discovery/data')
   check(oldData.body.admission?.installed === false, '老宿主上面板报告闸门缺席（降级态可见）')
+}
+
+// ---------------------------------------------------------------- 13. 激活持久化（session projection）
+{
+  /**
+   * 造一个最小 session projection 服务桩：行为贴近真 registry 的
+   * `register / stateOf`，但把「fold 后状态」挂在一个真实 Session 桩上。
+   *
+   * 桩 Session 只需要 `snapshotEvents()`（registry 冷读会调它），
+   * 再暴露一个 `append(event)` 让我们模拟「日志里多了一条事件」。
+   * @returns 服务桩与其反射面。
+   */
+  function makeProjectionService() {
+    const registrations = new Map()
+    const sessions = new WeakMap()
+    return {
+      /** 注册一个 unit；返回值形状与真 registry 一致（带 stateOf 的 handle）。 */
+      register(definition) {
+        registrations.set(definition.key, definition)
+        return Promise.resolve({
+          stateOf(session) {
+            return stateFor(definition, session)
+          },
+        })
+      },
+      /** 反射面：测试用。 */
+      __: { registrations, sessions },
+    }
+
+    /**
+     * 按真 registry 的语义算一个 unit 在某会话上的状态：
+     * 从 init 起把 `snapshotEvents()` 全部 fold 一遍。
+     * @param definition - 注册进来的 definition。
+     * @param session - 桩会话。
+     * @returns fold 出来的状态。
+     */
+    function stateFor(definition, session) {
+      let state = definition.init(session.header, 0)
+      for (const event of session.snapshotEvents()) state = definition.apply(state, event)
+      return state
+    }
+  }
+
+  /**
+   * 造一个桩 Session：`snapshotEvents()` 返回已 append 的事件。
+   * @param {string} cwd - 工作区目录。
+   * @returns 桩 session。
+   */
+  function makeSession(cwd) {
+    const events = []
+    return {
+      header: { cwd },
+      snapshotEvents() { return events },
+      /** 模拟一条已提交事件落进日志。 */
+      append(event) { events.push(event) },
+    }
+  }
+
+  const projection = makeProjectionService()
+  const ctx = boot({ sessionProjections: projection, stepAdmission: true })
+  await settleInjects(ctx)
+  check(ctx.__.injects.length > 0, 'sessionProjections 在场时 inject 回调被执行')
+  check(projection.__.registrations.has('tool-discovery:activation'), '注册了激活 projection unit')
+
+  const session = makeSession(join(tmp, 'ws-none'))
+  const agent = { id: 's14', session }
+
+  // ① 激活时工具输出带全量名单（供 presentationMeta 投影）。
+  const tool = ctx.__.tools.get('tool_discovery')
+  const first = await tool.execute({ name: 'web_search', activate: true }, { agent })
+  check(Array.isArray(first.activated) && first.activated.includes('web_search'), '激活返回全量名单')
+  check(first.activated.length === 1, '首次激活的全量名单只含这一个工具')
+
+  // ② presentationMeta 投影出 meta；查询类调用投影**空名单**而不是 undefined。
+  const meta = tool.output.presentationMeta({}, first)
+  check(meta?.tag === 'tool-discovery:activation', 'presentationMeta 打上激活标签')
+  check(Array.isArray(meta?.tools) && meta.tools.includes('web_search'), 'presentationMeta 带上全量名单')
+  const queried = await tool.execute({ query: 'mail' }, { agent })
+  const queriedMeta = tool.output.presentationMeta({}, queried)
+  // 宿主管线对投影结果做 lossless 快照，undefined 不在合法 JSON 里，会被判成
+  // `non-lossless JSON` 并把整次调用变成无效输出（线上 2026-11-14 踩过）。
+  check(queriedMeta !== undefined, '查询类调用也返回投影对象（不得返回 undefined）')
+  check(Array.isArray(queriedMeta?.tools) && queriedMeta.tools.length === 0, '查询类调用的投影是空名单')
+  check(JSON.parse(JSON.stringify(queriedMeta)).tag === 'tool-discovery:activation', '查询类投影是可 JSON 往返的纯数据')
+
+  // ③ 把这条结果按宿主的方式落进日志，fold 应恢复激活。
+  session.append({
+    type: 'tool/result',
+    data: {
+      turn: 1,
+      step: 1,
+      message: { toolCallId: 'c1', content: [], isError: false },
+      meta,
+    },
+  })
+  const restored = projection.__.registrations.get('tool-discovery:activation')
+  const folded = restored.apply(
+    restored.init(session.header, 0),
+    session.snapshotEvents()[0],
+  )
+  check(folded.tools.includes('web_search'), 'fold 从 tool/result.meta 恢复激活名单')
+
+  // ④ 无关事件必须返回同一引用（registry 靠 Object.is 零下游工作）。
+  const same = restored.apply(folded, { type: 'turn/start', data: { turn: 2 } })
+  check(same === folded, '无关事件返回同一状态引用')
+
+  // ⑤ 新会话（模拟重启后的进程）：内存里没有激活，但日志能 fold 回来。
+  const revived = boot({ sessionProjections: projection, stepAdmission: true })
+  await settleInjects(revived)
+  const revivedAgent = { id: 's14', session }
+  const revivedDeclared = await stepDeclarations(revived, revivedAgent)
+  check(revivedDeclared.includes('web_search'), '重启/恢复后激活自日志还原，工具仍在声明里')
+
+  // ⑥ 没有 sessionProjections 的老宿主：退化成纯内存，功能不变。
+  const legacy = boot({ stepAdmission: true })
+  check(legacy.__.injects.length === 0, '服务缺席时 inject 回调不被执行（挂起语义）')
+  const legacyAgent = { id: 's15', session: makeSession(join(tmp, 'ws-none')) }
+  const legacyTool = legacy.__.tools.get('tool_discovery')
+  await legacyTool.execute({ name: 'web_search', activate: true }, { agent: legacyAgent })
+  const legacyDeclared = await stepDeclarations(legacy, legacyAgent)
+  check(legacyDeclared.includes('web_search'), '无 projection 时仍靠进程内集合生效')
+}
+
+// ---------------------------------------------------------------- 15. 档位来源角标（origin）
+{
+  // 一个工具归「继承全局」、一个归「本工作区」、一个归「固定」、一个没有任何层写过（none）。
+  const home = join(tmp, 'home')
+  mkdirSync(join(home, 'tool-discovery'), { recursive: true })
+  writeFileSync(join(home, 'tool-discovery', 'global.json'), JSON.stringify({
+    defaultTools: ['read', 'bash'],
+    blockedTools: ['web_search'],
+  }))
+  const ws = join(tmp, 'ws-origin')
+  mkdirSync(join(ws, '.dsh'), { recursive: true })
+  writeFileSync(join(ws, '.dsh', 'tool-policy.json'), JSON.stringify({
+    default: ['mcp__mail__send'],   // 本工作区单独提为默认
+    blocked: ['danger_tool'],       // 本工作区单独屏蔽
+  }))
+  const ctx = boot({ workspaces: [{ id: 'w-origin', path: ws, title: 'ws-origin' }] })
+  const agent = { id: 's-origin', session: { header: { cwd: ws } } }
+  const data = await callRoute(
+    ctx.__.routes.get('/tool-discovery/data'),
+    'GET',
+    `/tool-discovery/data?sessionId=s-origin&workspacePath=${encodeURIComponent(ws)}`,
+  )
+  // 该用例走的是 policyForAgentOrPath（agent 未注册）——照样要带 origin。
+  const row = (name) => data.body.tools.find((item) => item.name === name)
+  check(row('read')?.origin === 'global', '全局默认档的工具报「继承全局」')
+  check(row('bash')?.origin === 'global', '全局默认的另一个工具同样报「继承全局」')
+  check(row('web_search')?.origin === 'global', '全局屏蔽的工具报「继承全局」')
+  check(row('mcp__mail__send')?.origin === 'workspace', '本工作区提为默认的工具报「本工作区」')
+  check(row('danger_tool')?.origin === 'workspace', '本工作区屏蔽的工具报「本工作区」')
+  check(row('tool_discovery')?.origin === 'pinned', '钉死工具报「固定」')
+  check(row('nope_tool') === undefined || row('nope_tool').origin === 'none', '未被任何层显式写过的工具归「none」兜底')
+
+  // origin 必须与 bucket 自洽：origin=workspace 的那条，档位要真的由工作区决定。
+  check(row('mcp__mail__send')?.bucket === 'default', '工作区 origin 的工具档位与来源一致')
+  check(row('danger_tool')?.bucket === 'blocked', '工作区 origin 的屏蔽工具档位与来源一致')
+  check(row('read')?.bucket === 'default', '全局 origin 的工具档位与来源一致')
+
+  // 会话级激活：origin 报 session。注意 web_search 已被上面那份 global.json 屏蔽，
+  // 先清掉它，否则激活也不会让它回到声明里（屏蔽优先于激活）。
+  rmSync(join(home, 'tool-discovery', 'global.json'), { force: true })
+  const liveAgent = { id: 's-origin-live', session: { header: { cwd: join(tmp, 'ws-none') } } }
+  // 面板要按 sessionId 解析出这个 agent 才能看到「会话」来源（全局视图没有激活这回事）。
+  const liveCtx = boot({ stepAdmission: true, agents: new Map([[liveAgent.id, liveAgent]]) })
+  const liveTool = liveCtx.__.tools.get('tool_discovery')
+  await liveTool.execute({ name: 'web_search', activate: true }, { agent: liveAgent })
+  const liveDeclared = await stepDeclarations(liveCtx, liveAgent)
+  check(liveDeclared.includes('web_search'), '会话激活让工具进声明（origin=session 的前置条件）')
+  const liveData = await callRoute(
+    liveCtx.__.routes.get('/tool-discovery/data'),
+    'GET',
+    `/tool-discovery/data?sessionId=${liveAgent.id}`,
+  )
+  const liveRow = liveData.body.tools.find((item) => item.name === 'web_search')
+  check(liveRow?.origin === 'session', '会话激活的工具在全局视图里报「会话」来源')
+
+  rmSync(join(home, 'tool-discovery', 'global.json'), { force: true })
+}
+
+// ---------------------------------------------------------------- 14. tool_discovery 钉死默认档
+{
+  // ① 全局文件把 tool_discovery 写进 blocked：读侧 bucketOf 必须仍报 default，
+  //    归一化侧也必须把它从 blocked 摘掉（面板显示与真实生效要一致）。
+  const home = join(tmp, 'home')
+  mkdirSync(join(home, 'tool-discovery'), { recursive: true })
+  writeFileSync(join(home, 'tool-discovery', 'global.json'), JSON.stringify({
+    defaultTools: ['read'],
+    blockedTools: ['tool_discovery', 'bash'],
+  }))
+  const ctx = boot({ stepAdmission: true })
+  const agent = { id: 's16', session: { header: { cwd: join(tmp, 'ws-none') } } }
+  const declared = await stepDeclarations(ctx, agent)
+  check(declared.includes('tool_discovery'), '全局 blocked 写 tool_discovery 也挡不住它（仍在声明里）')
+  check(!declared.includes('bash'), '同一个文件里被屏蔽的普通工具照常被挡（钉子只护自己）')
+
+  // 面板数据面：bucket 必须是 default、且不在 blockedTools 里。
+  const data = await callRoute(ctx.__.routes.get('/tool-discovery/data'), 'GET', '/tool-discovery/data')
+  const row = data.body.tools.find((item) => item.name === 'tool_discovery')
+  check(row?.bucket === 'default', '面板把 tool_discovery 报成默认档')
+  check(!data.body.global.blockedTools.includes('tool_discovery'), '归一化后 blockedTools 里不再有 tool_discovery')
+  check(data.body.global.defaultTools.includes('tool_discovery'), '归一化后 defaultTools 里一定有 tool_discovery')
+  check(data.body.counts.blocked === data.body.tools.filter((t) => t.bucket === 'blocked').length, '档位计数自洽')
+
+  // ② 执行闸也放行它（屏蔽判定读的是同一个 bucketOf）。
+  check(ctx.__.guards[0]({ name: 'tool_discovery', agent }) === undefined, 'guard 不拦 tool_discovery（即使写了 blocked）')
+  check(ctx.__.guards[0]({ name: 'bash', agent }) !== undefined, 'guard 仍拦真被屏蔽的普通工具')
+
+  // ③ 工作区层同理：把 tool_discovery 写进工作区 blocked 也无效。
+  const ws = join(tmp, 'ws-pin')
+  mkdirSync(join(ws, '.dsh'), { recursive: true })
+  writeFileSync(join(ws, '.dsh', 'tool-policy.json'), JSON.stringify({
+    default: [], blocked: ['tool_discovery', 'danger_tool'],
+  }))
+  const pinWs = boot({ stepAdmission: true })
+  const wsAgent = { id: 's17', session: { header: { cwd: ws } } }
+  const wsDeclared = await stepDeclarations(pinWs, wsAgent)
+  check(wsDeclared.includes('tool_discovery'), '工作区 blocked 写 tool_discovery 也挡不住它')
+  check(!wsDeclared.includes('danger_tool'), '工作区真屏蔽的工具照常被挡')
+
+  // ④ 索引段落永不列它（它是入口，不该出现在「没默认加载」的清单里）。
+  const index = pinWs.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent: wsAgent })
+  // 注意：索引的 header 文案本身就会提到「调 tool_discovery」，所以只能查**行条目**：
+  // 每条工具行都以 `- ` 开头，钉死工具不该出现在这些行里。
+  const indexRows = index.split('\n').filter((line) => line.startsWith('- '))
+  check(!indexRows.some((line) => line.startsWith('- tool_discovery')), '钉死工具永不出现在可发现索引的工具行里')
+
+  // ⑤ 插件配置侧（cordis.patch.yml 的 config）写进 blocked 同样无效。
+  const cfgCtx = makeCtx()
+  apply(cfgCtx, { defaultTools: ['read'], blockedTools: ['tool_discovery'], indexBudgetChars: 2000, summaryChars: 40 })
+  const cfgAgent = { id: 's18', session: { header: { cwd: join(tmp, 'ws-none') } } }
+  const cfgDeclared = await stepDeclarations(cfgCtx, cfgAgent)
+  check(cfgDeclared.includes('tool_discovery'), '插件配置的 blockedTools 写它也挡不住')
+
+  // ⑥ 面板路由写接口：即使 POST 一份含 tool_discovery 屏蔽的策略，落盘也不能是屏蔽态。
+  const route = ctx.__.routes.get('/tool-discovery/policy')
+  await callRoute(route, 'POST', '/tool-discovery/policy', {
+    scope: 'workspace',
+    workspacePath: ws,
+    value: { default: [], blocked: ['tool_discovery'] },
+  })
+  const disk = JSON.parse(readFileSync(join(ws, '.dsh', 'tool-policy.json'), 'utf8'))
+  check(!disk.blocked.includes('tool_discovery'), '面板写入的屏蔽名单落盘时被摘掉 tool_discovery')
+  check(disk.default.includes('tool_discovery'), '面板写入的默认名单落盘时被补上 tool_discovery')
+}
+
+rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
+
+// ---------------------------------------------------------------- 16. 名单新鲜度（默认可用的真含义）
+{
+  // 2026-11-17 线上事故：会话 23:28:26 建好、`agent/created` 也跑了，工作区
+  // 策略 23:28:49 才落盘，第一步 23:29:40 的 `request/header` 只带 12 个全局
+  // 默认工具，工作区里写着 default 的 7 个 gitea 工具全部缺席，到第二步才补上。
+  // 根因：准入名单只在 `agent/created` / `assemble` 时算，`resolve` 只看旧名单。
+  // 下面三条断言分别钉住「策略晚到」「注册晚到」「通知」三条路径。
+  const ws = join(tmp, 'ws-late')
+  mkdirSync(join(ws, '.dsh'), { recursive: true })
+  const agentList = []
+  const ctx = boot({ stepAdmission: true, agentList })
+  const agent = { id: 's19', session: { header: { cwd: ws } } }
+  await emit(ctx, 'agent/created', { agent })
+  agentList.push(agent)
+  check(ctx.__.listeners.some((item) => item.event === 'tools/change'), '注册了 tools/change 监听（注册晚到要能刷新名单）')
+
+  // ① 策略晚落盘：`agent/created` 时这里还是空目录，名单算出来只有全局默认档。
+  writeFileSync(join(ws, '.dsh', 'tool-policy.json'), JSON.stringify({ default: ['web_search', 'danger_tool'], blocked: [] }))
+  const late = await ctx.tools.resolve({ agent, signal: { throwIfAborted() {} } })
+  const lateNames = [...late.view(agent).keys()]
+  late.dispose()
+  check(lateNames.includes('web_search'), '策略晚落盘后，下一次 resolve 就按新策略收窄（不吃 agent/created 的旧名单）')
+  check(lateNames.includes('danger_tool'), '同一份晚到的策略里提出的工具一并生效')
+  check(!lateNames.includes('mcp__mail__send'), '新策略没提到的工具仍留在可发现档')
+
+  // ② 注册晚到：先 resolve（toolSet 已成型），再注册新工具并把策略补上，
+  //    走 `tools/change` 通知；不重新 resolve，直接读同一个 toolSet 的 view。
+  const before = await ctx.tools.resolve({ agent, signal: { throwIfAborted() {} } })
+  const beforeNames = [...before.view(agent).keys()]
+  check(!beforeNames.includes('later_tool'), '注册之前 view 里没有这个工具')
+  ctx.__.tools.set('later_tool', { name: 'later_tool', description: '晚注册的工具。' })
+  writeFileSync(join(ws, '.dsh', 'tool-policy.json'), JSON.stringify({ default: ['web_search', 'danger_tool', 'later_tool'], blocked: [] }))
+  await emit(ctx, 'tools/change', {})
+  const afterNames = [...before.view(agent).keys()]
+  before.dispose()
+  check(afterNames.includes('later_tool'), 'resolve 之后才注册的工具在同一个 step 的 view 里就可见（声明取 view 的时机晚于注册）')
+  check(afterNames.includes('web_search'), '新工具进来时其余默认档工具不丢')
+
+  // ③ `tools/change` 要照顾所有活着的 agent（宿主的 list() 是唯一入口）。
+  const secondAgent = { id: 's20', session: { header: { cwd: ws } } }
+  await emit(ctx, 'agent/created', { agent: secondAgent })
+  agentList.push(secondAgent)
+  ctx.__.tools.set('newest_tool', { name: 'newest_tool', description: '再晚一点的工具。' })
+  writeFileSync(join(ws, '.dsh', 'tool-policy.json'), JSON.stringify({ default: ['newest_tool'], blocked: [] }))
+  await emit(ctx, 'tools/change', {})
+  const first = await ctx.tools.resolve({ agent, signal: { throwIfAborted() {} } })
+  const second = await ctx.tools.resolve({ agent: secondAgent, signal: { throwIfAborted() {} } })
+  const firstNames = [...first.view(agent).keys()]
+  const secondNames = [...second.view(secondAgent).keys()]
+  check(firstNames.includes('newest_tool') && secondNames.includes('newest_tool'), 'tools/change 把名单刷新到每个活着的 agent')
+  check(!firstNames.includes('web_search') && !secondNames.includes('web_search'), '刷新后按最新策略走，不保留上一版默认档')
+
+  // ④ 失败开放：list() 抛异常时不能把注册动作带崩，后续 resolve 仍照常。
+  ctx.agents.list = () => { throw new Error('boom') }
+  await emit(ctx, 'tools/change', {})
+  ctx.agents.list = () => agentList
+  const survived = await ctx.tools.resolve({ agent, signal: { throwIfAborted() {} } })
+  const survivedNames = [...survived.view(agent).keys()]
+  survived.dispose()
+  check(survivedNames.includes('newest_tool'), 'list() 异常时 tools/change 失败开放，准入照常工作')
+
+  // ⑤ dispose 过的 agent 不因 tools/change 被重新收窄（失败开放语义不变）。
+  await emit(ctx, 'agent/disposed', { agent: secondAgent })
+  ctx.__.tools.set('after_dispose_tool', { name: 'after_dispose_tool', description: '无关工具。' })
+  await emit(ctx, 'tools/change', {})
+  const retired = await ctx.tools.resolve({ agent: secondAgent, signal: { throwIfAborted() {} } })
+  const retiredNames = [...retired.view(secondAgent).keys()]
+  retired.dispose()
+  check(retiredNames.length > 3, 'dispose 后 tools/change 不会把它重新收窄')
+
+  first.dispose()
+  second.dispose()
+  rmSync(join(ws, '.dsh', 'tool-policy.json'), { force: true })
+}
+
+// ---------------------------------------------------------------- 17. 面板工具全集的作用域
+{
+  // 线上现场（2026-11-18 用户报告）：BevyRtsDemo 的工作区面板里冒出 emlog 的 MCP 工具。
+  // 根因是数据面一律把「所有活 agent 的可见表」并进工具全集，而项目 MCP 是**会话作用域**
+  // 挂载的——在 A 项目会话里挂上来的工具，落到了 B 工作区的面板里。
+  // 修完后的契约：
+  //   ① 带 sessionId / workspacePath = 工作区视图，只并**同一工作区**的活 agent；
+  //   ② 不带任何参数 = 全局视图，仍并全部活 agent（agent preset 的文件工具要能编辑到）。
+  const wsBevy = join(tmp, 'ws-scope-a')
+  const wsEmlog = join(tmp, 'ws-scope-b')
+  mkdirSync(wsBevy, { recursive: true })
+  mkdirSync(wsEmlog, { recursive: true })
+
+  /** 只在 emlog 会话作用域挂载的 MCP 工具。 */
+  const emlogTool = { name: 'mcp__emlog__create_article', description: '在 emlog 发布文章。' }
+  const agentBevy = {
+    id: 's-scope-bevy',
+    session: { header: { cwd: wsBevy } },
+    scopedTools: [{ name: 'bevy_scope_tool', description: 'Bevy 会话自己的工具。' }],
+  }
+  const agentEmlog = { id: 's-scope-emlog', session: { header: { cwd: wsEmlog } }, scopedTools: [emlogTool] }
+  const ctx = boot({
+    workspaces: [
+      { id: 'w-bevy', path: wsBevy, title: 'ws-scope-a' },
+      { id: 'w-emlog', path: wsEmlog, title: 'ws-scope-b' },
+    ],
+    agents: new Map([[agentBevy.id, agentBevy], [agentEmlog.id, agentEmlog]]),
+    agentList: [agentBevy, agentEmlog],
+  })
+  const route = ctx.__.routes.get('/tool-discovery/data')
+  const namesOf = (body) => body.tools.map((tool) => tool.name)
+
+  // ① 工作区视图（按会议会话）不得带出别的工作区的会话作用域工具。
+  const bevyData = await callRoute(route, 'GET', `/tool-discovery/data?sessionId=${agentBevy.id}`)
+  check(bevyData.body.workspacePath === wsBevy, '工作区视图解析到会话自己的工作区')
+  check(!namesOf(bevyData.body).includes('mcp__emlog__create_article'), '别的会话挂的项目 MCP 不泄漏进本工作区面板')
+  check(namesOf(bevyData.body).includes('bevy_scope_tool'), '本工作区会话自己挂的工具仍在表里')
+  check(bevyData.body.counts.total === namesOf(bevyData.body).length, '裁剪后档位计数仍自洽')
+
+  // ② 用 workspacePath 显式点名同一个工作区，结论必须一致。
+  const bevyByPath = await callRoute(route, 'GET', `/tool-discovery/data?workspacePath=${encodeURIComponent(wsBevy)}`)
+  check(!namesOf(bevyByPath.body).includes('mcp__emlog__create_article'), '显式 workspacePath 同样不泄漏别的工作区的工具')
+  check(namesOf(bevyByPath.body).includes('bevy_scope_tool'), '显式 workspacePath 仍并本工作区的活 agent')
+
+  // ③ emlog 自己的面板照常看得见自己的工具（裁剪只按工作区，不按「谁先注册」）。
+  const emlogData = await callRoute(route, 'GET', `/tool-discovery/data?sessionId=${agentEmlog.id}`)
+  check(namesOf(emlogData.body).includes('mcp__emlog__create_article'), '本工作区的项目 MCP 工具在自己的面板里可见')
+  check(!namesOf(emlogData.body).includes('bevy_scope_tool'), '反向也不泄漏（emlog 面板看不到 Bevy 会话工具')
+
+  // ④ 全局面板（不带参数）仍并全部活 agent：agent preset 的文件工具不能因此编辑不到。
+  const globalData = await callRoute(route, 'GET', '/tool-discovery/data')
+  check(namesOf(globalData.body).includes('mcp__emlog__create_article'), '全局面板仍是所有活 agent 的并集')
+  check(namesOf(globalData.body).includes('bevy_scope_tool'), '全局面板并集里也有本工作区会话工具')
+  check(globalData.body.workspacePath === null, '全局面板不带 workspacePath')
+
+  // ⑤ 会话没进 `agents.list()`（登记表滞后）时，显式 sessionId 也要算上它自己。
+  const loner = {
+    id: 's-scope-loner',
+    session: { header: { cwd: wsBevy } },
+    scopedTools: [{ name: 'loner_tool', description: '只在本次会话里。' }],
+  }
+  const ctxLoner = boot({
+    workspaces: [{ id: 'w-loner', path: wsBevy, title: 'ws-scope-a' }],
+    agents: new Map([[loner.id, loner]]),
+    agentList: [],
+  })
+  const lonerData = await callRoute(ctxLoner.__.routes.get('/tool-discovery/data'), 'GET', `/tool-discovery/data?sessionId=${loner.id}`)
+  check(namesOf(lonerData.body).includes('loner_tool'), '不在 list() 里的会话按 sessionId 也并进来')
+}
+
+/**
+ * 等待所有 `ctx.inject` 桩产生的 promise 落地。
+ * @param {object} ctx - 桩上下文。
+ * @returns {Promise<void>}
+ */
+async function settleInjects(ctx) {
+  await Promise.all(ctx.__.injects)
 }
 
 /**

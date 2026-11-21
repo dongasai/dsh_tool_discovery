@@ -3,8 +3,8 @@
  *
  * **工具发现 —— 浏览器半边**：在右侧栏注册两个页签。
  *
- * - 「工具·全局」：管所有工作区都继承的底（默认档名单、全局屏蔽、索引预算）。
- * - 「工具发现·工作区」：只管理当前会话所在工作区的覆盖（追加默认 / 追加屏蔽），
+ * - 「工具·全局」：管所有工作区都继承的底（默认可用名单、全局屏蔽、索引预算）。
+ * - 「工具发现·工作区」：只管理当前会话所在工作区的覆盖（追加默认可用 / 追加屏蔽），
  *   页签正文绑定 `sidebar.right.pane.tab` 槽位传入的 `sessionId`，不提供工作区切换。
  *
  * ## 数据与约束
@@ -32,12 +32,66 @@
   /** Host 半边写入路由。 */
   const POLICY_PATH = '/tool-discovery/policy'
 
-  /** 三档的展示顺序与文案。 */
+  /**
+   * 档位被钉死的工具名：Host 半边（`index.js` 的 `PINNED`）拒绝把它们改出默认可用档，
+   * 面板这边要同步——否则用户点了「屏蔽」、保存看似成功，实际会被 Host 摘掉，
+   * 界面与生效结果对不上。改 Host 的 PINNED 时这里必须同步。
+   */
+  const PINNED = new Set(['tool_discovery'])
+
+  /** 钉死工具旁那枚只读标记的 tooltip 文案。 */
+  const PINNED_HINT = '该工具是插件入口，档位固定为默认可用，不可修改'
+
+  /**
+   * 三档的展示顺序、文案与一句话说明。
+   *
+   * 文案按「模型能拿到什么」来写，而不是内部枚举名：
+   * - 默认可用：完整定义进声明，模型可直接调用；
+   * - 可发现：不进声明，只在系统提示词的索引里留一行摘要，调 tool_discovery 激活后才可用；
+   * - 屏蔽：不注入提示词（声明与索引里都没有它），模型看不到也调不到。
+   */
   const BUCKETS = [
-    { id: 'default', label: '默认' },
-    { id: 'discoverable', label: '可发现' },
-    { id: 'blocked', label: '屏蔽' },
+    { id: 'default', label: '默认可用', hint: '完整定义进声明，模型可直接调用' },
+    { id: 'discoverable', label: '可发现', hint: '不进声明，只在提示词索引里留一行摘要；调 tool_discovery 激活后才可用' },
+    { id: 'blocked', label: '屏蔽', hint: '不注入提示词：声明与索引里都没有它，模型看不到也调不到' },
   ]
+
+  /**
+   * 档位来源角标的文案与说明（工作区面板用）。
+   * `session` 只在 Host 算会话级激活时出现，工作区面板一般看不到它，但语义要补齐。
+   */
+  const ORIGINS = {
+    pinned: { label: '固定', hint: '该工具是插件入口，档位固定为默认可用，不可修改' },
+    workspace: { label: '本工作区', hint: '这一档由当前工作区的策略文件单独设定' },
+    session: { label: '会话', hint: '本会话里被 tool_discovery 激活，临时提到默认可用' },
+    global: { label: '继承全局', hint: '这一档继承全局策略，当前工作区没有单独设置' },
+    none: { label: '继承全局', hint: '全局与本工作区都没有显式设置它，落在默认可发现档' },
+  }
+
+  /**
+   * 整组档位一致时那枚提示药丸的语义色：默认可用偏绿、屏蔽偏红、可发现**深灰底白字**。
+   *
+   * 可发现档用一对「反转色」token：`--dsw-alias-brand-primary-invert` 浅色下是深灰
+   * `#0f1115`、深色下翻成 `#f9fafb`；`--dsw-alias-label-primary-foreground` 浅色下是
+   * 白 `#fff`、深色下翻成近黑。两个都实测存在（主题包 2026-11-21 核实），
+   * 这样浅色主题拿到用户要的深灰底白字，深色主题自动反转仍保住对比度。
+   * 其余两档只改边框/文字色，底色沿用 `S.groupState` 的交互态叠加色。
+   */
+  const GROUP_STATE_STYLE = {
+    default: {
+      border: '1px solid var(--dsw-alias-state-success-primary, rgba(59,165,93,.8))',
+      color: 'var(--dsw-alias-state-success-primary, rgba(59,165,93,.8))',
+    },
+    discoverable: {
+      border: '1px solid var(--dsw-alias-brand-primary-invert, #3f3f46)',
+      background: 'var(--dsw-alias-brand-primary-invert, #3f3f46)',
+      color: 'var(--dsw-alias-label-primary-foreground, #fff)',
+    },
+    blocked: {
+      border: '1px solid var(--dsw-alias-state-error-primary, rgba(220,80,80,.8))',
+      color: 'var(--dsw-alias-state-error-primary, rgba(220,80,80,.8))',
+    },
+  }
 
   window.__ModuleLoader__.load({
     id: PACKAGE_NAME,
@@ -68,7 +122,7 @@
         buttonPrimary: {
           fontSize: '13px', padding: '5px 14px', borderRadius: '5px', cursor: 'pointer',
           border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.35))',
-          background: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,.12))', color: 'inherit',
+          background: 'var(--dsw-alias-bg-module-platform, rgba(127,127,127,.1))', color: 'inherit',
         },
         toolbar: { display: 'flex', alignItems: 'center', gap: '6px', flex: 'none' },
         input: {
@@ -79,15 +133,32 @@
         note: { margin: '0', fontSize: '13px', lineHeight: 1.6, opacity: 0.7 },
         error: {
           margin: '0', padding: '8px 10px', borderRadius: '6px', fontSize: '13px', lineHeight: 1.6,
-          border: '1px solid var(--dsw-alias-label-error, rgba(220,80,80,.8))',
+          border: '1px solid var(--dsw-alias-state-error-primary, rgba(220,80,80,.8))',
           whiteSpace: 'pre-wrap', wordBreak: 'break-word',
         },
         ok: {
           margin: '0', padding: '8px 10px', borderRadius: '6px', fontSize: '13px', lineHeight: 1.6,
-          border: '1px solid var(--dsw-alias-state-success, rgba(59,165,93,.8))',
+          border: '1px solid var(--dsw-alias-state-success-primary, rgba(59,165,93,.8))',
         },
         list: { display: 'flex', flexDirection: 'column', gap: '6px', overflow: 'auto', minHeight: 0 },
-        row: { display: 'flex', alignItems: 'center', gap: '12px', padding: '9px 8px', borderRadius: '5px' },
+        row: {
+          display: 'flex', alignItems: 'center', gap: '12px', padding: '9px 8px', borderRadius: '5px',
+          transition: 'background-color .12s ease',
+        },
+        /**
+         * 鼠标悬停的行：用 Harness 自己的悬停色（半透明叠加，浅色/深色主题都可见）。
+         *
+         * 注意**不要**用 `--dsw-alias-bg-layer-1/2/3`：那是一组「容器分层底色」，
+         * 浅色主题下三者都解析成纯白 `rgb(255,255,255)`，与面板底色完全相同，
+         * 画上去等于没画（2026-11-14 用户报「悬停无效果」的根因）。
+         * 亮色下 accent ≈ rgba(38,49,72,.14)，深色下 ≈ rgba(255,255,255,.24)，
+         * 对比度足够，且不会像实色那样在深色主题里糊成一块。
+         */
+        rowHover: {
+          display: 'flex', alignItems: 'center', gap: '12px', padding: '9px 8px', borderRadius: '5px',
+          background: 'var(--dsw-alias-interactive-bg-hover-accent, rgba(127,127,127,.16))',
+          transition: 'background-color .12s ease',
+        },
         name: {
           fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: '13px',
           fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flex: '0 0 34%',
@@ -100,7 +171,13 @@
         segOn: {
           fontSize: '12px', padding: '3px 10px', borderRadius: '999px', cursor: 'pointer',
           border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.45))',
-          background: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,.18))', color: 'inherit',
+          background: 'var(--dsw-alias-interactive-bg-active, rgba(127,127,127,.12))', color: 'inherit',
+        },
+        pinned: {
+          display: 'inline-flex', alignItems: 'center', flex: 'none', opacity: 0.6,
+          fontSize: '12px', padding: '3px 10px', borderRadius: '999px',
+          border: '1px dashed var(--dsw-alias-border-l2, rgba(127,127,127,.45))',
+          whiteSpace: 'nowrap',
         },
         segOff: {
           fontSize: '12px', padding: '3px 10px', borderRadius: '999px', cursor: 'pointer',
@@ -109,14 +186,34 @@
         groupHead: {
           display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 8px',
           cursor: 'pointer', userSelect: 'none', flex: 'none', position: 'sticky', top: 0,
-          background: 'var(--dsw-alias-bg-layer-1, rgba(127,127,127,.04))',
+          transition: 'background-color .12s ease',
+          background: 'var(--dsw-alias-bg-module-platform, rgba(127,127,127,.06))',
           borderBottom: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.2))',
+          zIndex: 1,
+        },
+        /**
+         * 鼠标悬停的分组头：底色调亮一档（sticky 背景本来就有色，只加深不改布局）。
+         * 同样避开 `bg-layer-3`（浅色主题解析成纯白，反而比常态更亮）。
+         */
+        groupHeadHover: {
+          display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 8px',
+          cursor: 'pointer', userSelect: 'none', flex: 'none', position: 'sticky', top: 0,
+          background: 'var(--dsw-alias-interactive-bg-hover-accent, rgba(127,127,127,.16))',
+          borderBottom: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.2))',
+          transition: 'background-color .12s ease',
           zIndex: 1,
         },
         groupLabel: { fontSize: '13px', fontWeight: 700, opacity: 0.8, whiteSpace: 'nowrap', flex: '0 0 auto' },
         groupCount: {
           fontSize: '12px', padding: '0 8px', borderRadius: '999px', lineHeight: '18px',
-          background: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,.15))', opacity: 0.7, flex: '0 0 auto',
+          // 常态底与分组头同色（`bg-module-platform`）会糊成一片，改用交互态叠加色做药丸底。
+          background: 'var(--dsw-alias-interactive-bg-active, rgba(127,127,127,.15))', opacity: 0.7, flex: '0 0 auto',
+        },
+        /** 分组状态药丸：整组档位一致时才挂；边框/文字色按档位给语义色。 */
+        groupState: {
+          fontSize: '11px', lineHeight: '16px', padding: '0 7px', borderRadius: '999px',
+          background: 'var(--dsw-alias-interactive-bg-active, rgba(127,127,127,.12))',
+          whiteSpace: 'nowrap', flex: '0 0 auto',
         },
         chevron: {
           fontSize: '11px', opacity: 0.45, flex: 'none', display: 'inline-block',
@@ -128,6 +225,22 @@
           background: 'transparent', color: 'inherit', opacity: 0.85,
         },
         groupBody: { display: 'flex', flexDirection: 'column', gap: '1px' },
+        /** 档位来源角标：小、圆角、虚线边，不抢档位开关的注意力。 */
+        origin: {
+          display: 'inline-flex', alignItems: 'center', flex: 'none',
+          fontSize: '11px', lineHeight: '16px', padding: '0 7px', borderRadius: '999px',
+          border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.4))',
+          opacity: 0.62, whiteSpace: 'nowrap',
+        },
+        /** 本工作区单独设置的那一档：给一点强调色，好和「继承」区分开。 */
+        originOwn: {
+          display: 'inline-flex', alignItems: 'center', flex: 'none',
+          fontSize: '11px', lineHeight: '16px', padding: '0 7px', borderRadius: '999px',
+          border: '1px solid var(--dsw-alias-state-business-primary, rgba(65,118,230,.9))',
+          color: 'var(--dsw-alias-state-business-primary, rgba(65,118,230,.9))',
+          background: 'var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.1))',
+          whiteSpace: 'nowrap',
+        },
       }
 
       /**
@@ -147,6 +260,12 @@
           const [saving, setSaving] = React.useState(false)
           const [query, setQuery] = React.useState('')
           const [collapsed, setCollapsed] = React.useState(() => new Set())
+          /**
+           * 当前鼠标悬停的行/分组键。只存一个字符串：
+           * 值是工具名或 `g:<供应商 id>`，null 表示没悬停任何东西。
+           * 用单值而不是 Map 可以保证同一时刻最多一个高亮。
+           */
+          const [hover, setHover] = React.useState(null)
           const alive = React.useRef(true)
           React.useEffect(() => {
             alive.current = true
@@ -181,7 +300,7 @@
           React.useEffect(() => { void load() }, [load])
 
           /**
-           * 保存草稿：默认档与屏蔽档两个名单直接落盘。
+           * 保存草稿：默认可用与屏蔽两个名单直接落盘。
            * @returns 无。
            */
           const save = async () => {
@@ -225,6 +344,8 @@
            * @returns 无。
            */
           const setBucket = (toolName, bucket) => {
+            // 钉死工具：整行只读，连草稿都不改（Host 侧同样拒绝，两边一致才不误导）。
+            if (PINNED.has(toolName)) return
             setDraft((current) => (current === undefined ? current : { ...current, [toolName]: bucket }))
           }
 
@@ -247,6 +368,19 @@
             if (source.id === 'other') return '其他'
             if (source.id.startsWith('plugin:')) return source.label || source.id.slice('plugin:'.length)
             return source.label || source.id
+          }
+          /**
+           * 取一个工具的档位来源角标。Host 侧 `originOf` 报的是「谁定了这一档」，
+           * 这里把它翻成展示用的 `{ label, hint, own }`。
+           * @param tool - 数据面给的工具行（带 `origin`）。
+           * @returns `{ label, hint, own }` 或 `undefined`（取不到就不挂角标）。
+           */
+          const originOf = (tool) => {
+            const origin = tool.origin
+            if (typeof origin !== 'string' || origin === '') return undefined
+            const meta = ORIGINS[origin]
+            if (meta === undefined) return undefined
+            return { ...meta, own: origin === 'workspace' }
           }
           /** 供应商展示顺序：与 Host 半边 VENDOR_RULES 表同序，未知供应商排后。 */
           const VENDOR_ORDER = [
@@ -281,6 +415,19 @@
               return next
             })
           }
+          /**
+           * 顶部「全部收起 / 全部展开」只作用于当前可见（过滤后）的分组：
+           * 只要还有一个可见分组是展开的，按钮就是「全部收起」；全部收起后才变「全部展开」。
+           * 收起时合并进已有 collapsed，避免把被过滤掉的分组的折叠状态冲掉。
+           */
+          const allCollapsed = ordered.length > 0 && ordered.every((group) => collapsed.has(group.id))
+          const toggleAllGroups = () => {
+            if (allCollapsed) {
+              setCollapsed(new Set())
+            } else {
+              setCollapsed((current) => new Set([...current, ...ordered.map((group) => group.id)]))
+            }
+          }
 
           /**
            * 给一个供应商整组设档。
@@ -292,22 +439,51 @@
             setDraft((current) => {
               if (current === undefined) return current
               const next = { ...current }
-              for (const tool of group.items) next[tool.name] = bucket
+              // 钉死工具不跟组一起改档。
+              for (const tool of group.items) if (!PINNED.has(tool.name)) next[tool.name] = bucket
               return next
             })
+          }
+
+          /**
+           * 整组档位一致时返回那个档位 id，否则 undefined（混档 / 空组不挂提示）。
+           *
+           * 按草稿算而非 `tool.bucket`：草稿含用户点开关但还没保存的改动，
+           * 这样整组设档或逐个改档后，分组头的提示会立刻跟着变，所见即所得。
+           *
+           * @param group - 当前供应商分组。
+           * @returns 档位 id 或 undefined。
+           */
+          const uniformBucketOf = (group) => {
+            if (group.items.length === 0) return undefined
+            const first = draft?.[group.items[0].name] ?? group.items[0].bucket
+            for (const tool of group.items) {
+              if ((draft?.[tool.name] ?? tool.bucket) !== first) return undefined
+            }
+            return first
           }
 
           return h('div', { style: S.root },
             h('div', { style: S.head },
               h('h3', { style: S.title }, isGlobal ? '工具自动发现' : '工具发现·工作区'),
               h('span', { style: S.counts },
-                `共 ${data.counts.total} · 默认 ${counters.default} · 可发现 ${counters.discoverable} · 屏蔽 ${counters.blocked}`),
+                `共 ${data.counts.total} · 默认可用 ${counters.default} · 可发现 ${counters.discoverable} · 屏蔽 ${counters.blocked}`),
               h('span', { style: S.spacer }),
+              h('button', {
+                style: S.button,
+                type: 'button',
+                disabled: ordered.length === 0,
+                title: allCollapsed ? '展开当前所有可见分组' : '收起当前所有可见分组',
+                'aria-label': allCollapsed ? '展开所有分组' : '收起所有分组',
+                onClick: toggleAllGroups,
+              }, allCollapsed ? '全部展开' : '全部收起'),
               h('button', { style: S.button, type: 'button', disabled: loading, onClick: () => void load() }, '刷新'),
               h('button', { style: S.buttonPrimary, type: 'button', disabled: saving, onClick: () => void save() }, saving ? '保存中…' : '保存')),
             h('p', { style: S.note }, isGlobal
               ? '这里的名单是所有工作区的底；工作区只能在此基础上追加屏蔽，不能解屏蔽。'
-              : `只管理当前会话所在工作区。当前目标：${data.workspacePath ?? '（未选择）'}`),
+              : `只管理当前会话所在工作区。当前目标：${data.workspacePath ?? '（未选择）'}。`
+                + '每行右侧角标（及分组头的「本工作区 N」）说明这一档的来源：'
+                + '「本工作区」= 这份工作区策略单独设的，「继承全局」= 跟随全局策略（这里没动过）。'),
             h('div', { style: S.toolbar },
               h('input', {
                 style: S.input,
@@ -320,41 +496,94 @@
             h('div', { style: S.list },
               ordered.flatMap((group) => {
                 const isCollapsed = collapsed.has(group.id)
-                return [
-                  h('div', {
-                    key: 'g:' + group.id,
-                    style: S.groupHead,
-                    onClick: () => toggleGroup(group.id),
-                    role: 'button',
-                    'aria-expanded': !isCollapsed,
+                const groupKey = 'g:' + group.id
+                const headHover = hover === groupKey
+                /**
+                 * 整组同一档时，在分组头挂一枚提示药丸（如「全部默认可用」）；
+                 * 混档或空组不挂——没有「一致的档位」可说。文案取档位的展示名，
+                 * 与行内三档开关保持同一套措辞。
+                 */
+                const uniformBucket = uniformBucketOf(group)
+                const uniformLabel = uniformBucket === undefined
+                  ? undefined
+                  : BUCKETS.find((bucket) => bucket.id === uniformBucket)?.label
+                const statePill = uniformLabel === undefined ? null : h('span', {
+                  key: 'gstate:' + group.id,
+                  style: { ...S.groupState, ...GROUP_STATE_STYLE[uniformBucket] },
+                  title: `本组 ${group.items.length} 个工具全部为「${uniformLabel}」档`,
+                  'aria-label': `分组状态：全部${uniformLabel}`,
+                }, `全部${uniformLabel}`)
+                /**
+                 * 「本工作区」提示也挂到分组头：显示本组有几个工具的档位是当前工作区
+                 * 策略单独设定的（读 Host 的 `origin`）。全局面板不挂——那里没有
+                 * 「本工作区」这回事，与行内来源角标保持一致。
+                 */
+                const workspaceCount = group.items.filter((tool) => tool.origin === 'workspace').length
+                const groupOriginPill = isGlobal || workspaceCount === 0 ? null : h('span', {
+                  key: 'gorigin:' + group.id,
+                  style: S.originOwn,
+                  title: `本组有 ${workspaceCount} 个工具由当前工作区策略单独设定`,
+                  'aria-label': `分组来源：本工作区 ${workspaceCount}`,
+                }, `本工作区 ${workspaceCount}`)
+                const groupHead = h('div', {
+                  key: groupKey,
+                  style: headHover ? S.groupHeadHover : S.groupHead,
+                  onClick: () => toggleGroup(group.id),
+                  onMouseEnter: () => setHover(groupKey),
+                  onMouseLeave: () => setHover((current) => (current === groupKey ? null : current)),
+                  role: 'button',
+                  'aria-expanded': !isCollapsed,
+                },
+                h('span', { style: { ...S.chevron, transform: isCollapsed ? 'rotate(-90deg)' : 'rotate(0deg)' } }, '▾'),
+                h('span', { style: S.groupLabel }, sourceLabel(group.source)),
+                h('span', { style: S.groupCount }, group.items.length),
+                statePill,
+                groupOriginPill,
+                h('span', { style: S.spacer }),
+                h('span', { style: { display: 'inline-flex', gap: '4px' } },
+                  BUCKETS.map((bucket) => h('button', {
+                    key: bucket.id,
+                    type: 'button',
+                    style: S.quick,
+                    title: `${bucket.hint}（点此把本组全部工具设为「${bucket.label}」）`,
+                    'aria-label': `把本供应商全部工具设为${bucket.label}`,
+                    onClick: (event) => {
+                      event.stopPropagation()
+                      setBucketForGroup(group, bucket.id)
+                    },
+                  }, `全部设为${bucket.label}`))))
+                const rows = isCollapsed ? [] : group.items.map((tool) => {
+                  // 每个工具算一次来源角标，别在 JSX 里重复调用。
+                  const origin = originOf(tool)
+                  const isHover = hover === tool.name
+                  return h('div', {
+                    key: tool.name,
+                    style: isHover ? S.rowHover : S.row,
+                    onMouseEnter: () => setHover(tool.name),
+                    onMouseLeave: () => setHover((current) => (current === tool.name ? null : current)),
                   },
-                    h('span', { style: { ...S.chevron, transform: isCollapsed ? 'rotate(-90deg)' : 'rotate(0deg)' } }, '▾'),
-                    h('span', { style: S.groupLabel }, sourceLabel(group.source)),
-                    h('span', { style: S.groupCount }, group.items.length),
-                    h('span', { style: S.spacer }),
-                    h('span', { style: { display: 'inline-flex', gap: '4px' } },
-                      BUCKETS.map((bucket) => h('button', {
-                        key: bucket.id,
-                        type: 'button',
-                        style: S.quick,
-                        title: `把本供应商全部工具设为「${bucket.label}」`,
-                        'aria-label': `把本供应商全部工具设为${bucket.label}`,
-                        onClick: (event) => {
-                          event.stopPropagation()
-                          setBucketForGroup(group, bucket.id)
-                        },
-                      }, `全部设为${bucket.label}`)))),
-                  ...(isCollapsed ? [] : group.items.map((tool) => h('div', { key: tool.name, style: S.row },
                     h('span', { style: S.name, title: tool.name }, tool.name),
                     h('span', { style: S.summary, title: tool.summary }, tool.summary),
-                    h('span', { style: S.seg },
-                      BUCKETS.map((bucket) => h('button', {
-                        key: bucket.id,
-                        type: 'button',
-                        style: (draft?.[tool.name] ?? tool.bucket) === bucket.id ? S.segOn : S.segOff,
-                        onClick: () => setBucket(tool.name, bucket.id),
-                      }, bucket.label)))))),
-                ]
+                    // 钉死工具不渲染三档开关，改成一个明确的只读标记（Host 侧同样拒绝改档）。
+                    PINNED.has(tool.name)
+                      ? h('span', { style: S.pinned, title: PINNED_HINT }, '固定 · 默认可用')
+                      : h('span', { style: S.seg },
+                        BUCKETS.map((bucket) => h('button', {
+                          key: bucket.id,
+                          type: 'button',
+                          title: bucket.hint,
+                          'aria-label': `${tool.name} 设为${bucket.label}：${bucket.hint}`,
+                          style: (draft?.[tool.name] ?? tool.bucket) === bucket.id ? S.segOn : S.segOff,
+                          onClick: () => setBucket(tool.name, bucket.id),
+                        }, bucket.label))),
+                    // 档位来源角标：工作区面板才显示（全局面板里没有「继承」这回事）。
+                    isGlobal || origin === undefined ? null : h('span', {
+                      style: origin.own ? S.originOwn : S.origin,
+                      title: origin.hint,
+                      'aria-label': `档位来源：${origin.label}`,
+                    }, origin.label))
+                })
+                return [groupHead, ...rows]
               }),
               filtered.length === 0 ? h('p', { style: S.note }, '没有匹配的工具。') : null))
         }
@@ -430,7 +659,7 @@
               id: `${TAB_WORKSPACE}-guide`,
               order: 31,
               title: () => '工具发现·工作区',
-              description: () => '管理当前工作区的默认档与屏蔽',
+              description: () => '管理当前工作区的默认可用与屏蔽',
               icon: GuideIcon,
             }],
           }), 'tool-discovery: workspace tab')

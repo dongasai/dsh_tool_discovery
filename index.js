@@ -2,14 +2,14 @@
  * @module @dongasai/dsh-tool-discovery
  *
  * **工具发现 —— Host 半边**：把模型直接看到的工具面收缩成「默认可用」一档，
- * 其余工具只在系统提示词里留一行索引（名字 + 一句话），由 `tool_find` 查到、
+ * 其余工具只在系统提示词里留一行索引（名字 + 一句话），由 `tool_discovery` 查到、
  * 激活后才进模型声明；另有一档「屏蔽」既不列索引也拒绝执行。
  *
  * ## 三档
  *
  * - `default`：完整 schema 进模型声明，可直接调用。
- * - `discoverable`：不进声明，只有一行索引；`tool_find` 命中后可激活。
- * - `blocked`：不进声明、不进索引、`tool_find` 不返回，执行被 guard 拒绝。
+ * - `discoverable`：不进声明，只有一行索引；`tool_discovery` 命中后可激活。
+ * - `blocked`：不进声明、不进索引、`tool_discovery` 不返回，执行被 guard 拒绝。
  *
  * ## 策略三层（高 → 低）
  *
@@ -28,6 +28,19 @@
  * 2. **屏蔽必须再叠 guard**：瀑布改不了执行解析，否则模型照样能调。
  * 3. **策略读取是同步的**：guard 是同步函数，所以策略文件按 (mtime,size) 缓存后
  *    用 `readFileSync` 读——一次 statSyscall 换一致性，代价可忽略。
+ *
+ * ## 激活持久化
+ *
+ * 会话级激活集合挂在一个 **session projection**（key `tool-discovery:activation`）上，
+ * 状态只有 `{ tools: string[] }`，随会话日志 fold 回来，所以重启宿主 / 恢复会话后
+ * 激活不丢。
+ *
+ * 落日志的载体是 `tool_discovery` 自己的 `tool/result.meta`（`presentationMeta` 投影）——
+ * 宿主有硬规则「携带状态的事件必须带**改完之后完整**的状态，不能是增量」，
+ * 所以 meta 里写的是本次激活后的**全量**名单，而非「又加了哪个」。
+ *
+ * 投影服务是**可选**依赖：宿主没有 `sessionProjections`（老宿主）时退化成进程内 Map，
+ * 与 v0.1 行为一致；有则两者取并集（内存负责本步即时生效，投影负责跨进程恢复）。
  */
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -46,14 +59,50 @@ export const inject = [
   'workspaceRegistry',
 ]
 
+// `sessionProjections` **故意不列进硬依赖**：它在真宿主里几乎总是存在，但老宿主与
+// 探针桩可能没有；列进来会让整插件在缺席时干脆不加载，而激活持久化本就应当是可降级的。
+// 所以走 `ctx.inject(['sessionProjections'], ...)` 做可选挂载（见 apply 开头）。
+
 /** 本插件自己注册的发现工具名。 */
-const TOOL_FIND = 'tool_find'
+const TOOL_DISCOVERY = 'tool_discovery'
 
 /** 永远不进过滤的保留工具名（`run_code` 是 PTC 传输层，删掉整条链路就废了）。 */
-const RESERVED = new Set([TOOL_FIND, 'run_code'])
+const RESERVED = new Set([TOOL_DISCOVERY, 'run_code'])
+
+/**
+ * 档位被钉死的工具：无论全局/工作区/磁盘文件怎么写，`bucketOf` 一律返回 `default`。
+ *
+ * 目前只有 `tool_discovery` 自己——它是本插件的入口，模型一旦看不到它就再也拿不到
+ * 任何可发现工具，所以它的可见度不允许被策略改掉。
+ *
+ * 两道防线（都靠这个常量，不是靠调用方自觉）：
+ *
+ * 1. **写侧**：`pinReservedTools` 在归一化策略时把它从屏蔽名单摘掉、塞进默认名单——
+ *    面板显示的就是生效结果，磁盘里也不会留下一条「屏蔽了入口」的脏记录。
+ * 2. **读侧**：三处 `bucketOf` 第一句就判 PINNED，连屏蔽都压不住——
+ *    即便某条策略路径绕过了归一化，档位结论也不会变。
+ *
+ * 与 {@link RESERVED} 的区别：RESERVED 是「不进索引、恒进准入」（把工具从可发现档挪走）；
+ * PINNED 是「档位表达式本身被改写」，连屏蔽都拦不住。`run_code` 只占前者的语义
+ * （它本来就不在主工具的档位体系里）。
+ */
+const PINNED = new Set([TOOL_DISCOVERY])
 
 /** 索引段落在提示词里的名字。 */
 const INDEX_SECTION = 'tool-discovery:index'
+
+/** 激活集合的 session projection 键。 */
+const ACTIVATION_KEY = 'tool-discovery:activation'
+
+/** 激活集合 projection 的状态版本：状态字段或 fold 语义变了就 +1。 */
+const ACTIVATION_STATE_VERSION = 1
+
+/**
+ * `tool/result.meta` 里标识「这条结果带着激活后的全量名单」的标签。
+ * 用它而不是自造事件类型：meta 由宿主随 `tool/result` 一起落日志，
+ * 满足「携带状态的事件必须带改完之后完整状态」的硬规则。
+ */
+const ACTIVATION_META_TAG = 'tool-discovery:activation'
 
 /** 全局策略文件名（落在 `$DSH_HOME/tool-discovery/` 下）。 */
 const GLOBAL_FILE = 'global.json'
@@ -65,7 +114,7 @@ const ROUTE_PREFIX = '/tool-discovery'
 const DEFAULT_CONFIG = {
   defaultTools: [
     'read', 'write', 'edit', 'glob', 'grep', 'bash',
-    'todo_write', 'ask_user_question', 'skill', 'present', 'read_image', TOOL_FIND,
+    'todo_write', 'ask_user_question', 'skill', 'present', 'read_image', TOOL_DISCOVERY,
   ],
   blockedTools: [],
   indexBudgetChars: 4000,
@@ -74,15 +123,67 @@ const DEFAULT_CONFIG = {
 }
 
 /**
- * 插件正文：注册索引段落、assemble 瀑布、屏蔽 guard、`tool_find` 与两条面板路由。
+ * 插件正文：注册索引段落、assemble 瀑布、屏蔽 guard、`tool_discovery` 与两条面板路由。
  * @param ctx - Host 上下文。
  * @param config - `cordis.patch.yml` 里的插件配置。
  */
 export function apply(ctx, config = {}) {
   const base = normalizeConfig(config)
 
-  /** 会话级激活集合：`sessionId → Set<toolName>`。 */
+  /** 会话级激活集合：`sessionId → Set<toolName>`（进程内，负责「本步即刻生效」）。 */
   const activations = new Map()
+
+  /**
+   * 激活 projection 的 registration handle（宿主有 `sessionProjections` 时才存在）。
+   * @type {{ stateOf(session: object): { tools?: string[] } } | undefined}
+   */
+  let activationHandle
+
+  // 激活持久化：作为**可选**依赖挂一个 session projection。
+  // 宿主没有这个服务（老宿主 / 探针桩）时不注册，`activationHandle` 保持 undefined，
+  // 读路径自动退化成进程内 Map——与 v0.1 行为一致。
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['sessionProjections'], async (scoped) => {
+      activationHandle = await scoped.sessionProjections.register({
+        key: ACTIVATION_KEY,
+        stateSchema: activationStateSchema,
+        init: () => EMPTY_ACTIVATION,
+        apply: foldActivationEvent,
+        stateVersion: ACTIVATION_STATE_VERSION,
+        // 纯 Host 侧状态，不投影给客户端（面板要的是策略，不是激活历史）。
+        // 不声明 wire 即 host-only。
+      })
+    })
+  }
+
+  /**
+   * 读一个 agent 的激活名单：进程内集合 ∪ projection 状态。
+   *
+   * projection 负责跨进程/会话恢复（会话日志 fold 出来的），内存集合负责「刚激活
+   * 这一步就生效」。两者取并集，任一方不可用都不影响另一方（失败开放）。
+   *
+   * @param agent - 目标 agent，可为空。
+   * @returns 激活工具名的集合（可能是空集常量）。
+   */
+  function activationOf(agent) {
+    const memory = sessionIdOf(agent) === undefined
+      ? EMPTY_SET
+      : activations.get(sessionIdOf(agent)) ?? EMPTY_SET
+    if (activationHandle === undefined) return memory
+    const session = agent?.session
+    if (session === null || typeof session !== 'object') return memory
+    let restored
+    try {
+      restored = activationHandle.stateOf(session)
+    } catch {
+      // 会话还没准备好 / 日志不可读：退回进程内集合。
+      return memory
+    }
+    const names = activationToolsOf(restored)
+    if (names.length === 0) return memory
+    if (memory.size === 0) return new Set(names)
+    return new Set([...memory, ...names])
+  }
 
   /** 全局策略缓存：`{ stamp, value }`。 */
   let globalCache = { stamp: '', value: undefined }
@@ -200,20 +301,43 @@ export function apply(ctx, config = {}) {
     const global = readGlobal()
     const workspacePath = workspacePathOf(agent)
     const workspace = readWorkspace(workspacePath)
-    const sessionId = agent?.id === undefined ? undefined : String(agent.id)
-    const activated = sessionId === undefined ? EMPTY_SET : activations.get(sessionId) ?? EMPTY_SET
+    const activated = activationOf(agent)
     const blocked = new Set([...global.blockedTools, ...workspace.blocked])
     const defaults = new Set([...global.defaultTools, ...workspace.default])
+    // 工作区自己写过哪些名字：originOf 靠它区分「继承」与「本工作区单独设置」。
+    const workspaceBlocked = new Set(workspace.blocked)
+    const workspaceDefault = new Set(workspace.default)
     return {
       global,
       workspace,
       workspacePath,
       activated,
       bucketOf(toolName) {
+        // 钉死的工具（tool_discovery）永远默认档：磁盘里写了 blocked、面板点了屏蔽都压不住。
+        if (PINNED.has(toolName)) return 'default'
         if (blocked.has(toolName)) return 'blocked'
         if (activated.has(toolName)) return 'default'
         if (defaults.has(toolName)) return 'default'
         return 'discoverable'
+      },
+      /**
+       * 这一档是**谁**定的：给工作区面板挂角标用（继承全局 / 本工作区单独设置）。
+       *
+       * 判定顺序必须与 {@link bucketOf} 逐条对齐——档位怎么算出来，来源就怎么报；
+       * 两者错位会让面板显示「本工作区设置成屏蔽」而实际生效的是全局屏蔽。
+       *
+       * @param toolName - 工具名。
+       * @returns `'pinned' | 'workspace' | 'session' | 'global' | 'none'`。
+       *   `none` = 没有任何一层显式写过它（落在「其余一律可发现」的兜底），
+       *   面板相应地显示成「继承全局」。
+       */
+      originOf(toolName) {
+        if (PINNED.has(toolName)) return 'pinned'
+        if (blocked.has(toolName)) return workspaceBlocked.has(toolName) ? 'workspace' : 'global'
+        if (activated.has(toolName)) return 'session'
+        if (workspaceDefault.has(toolName)) return 'workspace'
+        if (global.defaultTools.has(toolName)) return 'global'
+        return 'none'
       },
       budgetChars: workspace.indexBudgetChars ?? global.indexBudgetChars,
       summaryChars: workspace.summaryChars ?? global.summaryChars,
@@ -267,7 +391,7 @@ export function apply(ctx, config = {}) {
 
     const header = [
       '<available-tools-index>',
-      '下面这些工具没有默认加载，模型看不到它们的完整定义。需要时先调 tool_find（query 或 name），',
+      '下面这些工具没有默认加载，模型看不到它们的完整定义。需要时先调 tool_discovery（query 或 name），',
       '确认后带 activate:true 再调一次，工具就会出现在你的声明里。',
     ].join('\n')
     const footer = '</available-tools-index>'
@@ -277,10 +401,10 @@ export function apply(ctx, config = {}) {
     const fallback = packed.lines.length === 0 ? packRows(rows, budget - header.length - footer.length, false) : packed
     const chosen = packed.lines.length === 0 ? fallback : packed
     if (chosen.lines.length === 0) {
-      return [header, `（本工作区可发现工具 ${rows.length} 个，索引预算 ${budget} 字符列不下；用 tool_find 按关键词检索。）`, footer].join('\n')
+      return [header, `（本工作区可发现工具 ${rows.length} 个，索引预算 ${budget} 字符列不下；用 tool_discovery 按关键词检索。）`, footer].join('\n')
     }
     const tail = chosen.omitted > 0
-      ? [`（还有 ${chosen.omitted} 个未列出，用 tool_find 按关键词检索。）`, footer]
+      ? [`（还有 ${chosen.omitted} 个未列出，用 tool_discovery 按关键词检索。）`, footer]
       : [footer]
     return [header, ...chosen.lines, ...tail].join('\n')
   }
@@ -289,7 +413,7 @@ export function apply(ctx, config = {}) {
 
   /**
    * 本轮的「模型可见」名单：`agent → Set<工具名>`。
-   * 由 {@link syncAdmission} 写入，`tool_find` 与面板复用它，
+   * 由 {@link syncAdmission} 写入，`tool_discovery` 与面板复用它，
    * 保证「提示词列出来的」和「声明里给的」永远是同一份。
    */
   const admitted = new WeakMap()
@@ -371,6 +495,30 @@ export function apply(ctx, config = {}) {
     admission.forget(agent)
   })
 
+  // 注册表一有变动就把所有活着的 agent 的准入名单重算一遍。
+  // 场景：会话已经建好、第一步的 `resolve` 也跑过了，某个插件的 `apply`
+  // 这时才把它的工具注册进来（宿主 0.2.2 实测：boot 时 31 个 bundle 的
+  // `apply` 谁先谁后并无保证，gitea 那 7 个工具就晚于 `agent/created`）。
+  // 不在这里补算，工作区里明明写着 `default` 的工具要等到下一步才进声明——
+  // 用户看到的就是「默认可用却没可见」。boot 期还没有 agent，`list()` 为空，
+  // 这条监听基本零成本。
+  ctx.on('tools/change', () => {
+    let agents = []
+    try {
+      agents = ctx.agents.list()
+    } catch {
+      return
+    }
+    for (const agent of agents) {
+      try {
+        if (admission.isRetired(agent)) continue
+        syncAdmission(agent)
+      } catch {
+        /* 单个 agent 算不出来不影响其余 agent，也不影响注册本身 */
+      }
+    }
+  })
+
   // ---------------------------------------------------------------- 执行闸
 
   ctx.tools.guard((execution) => {
@@ -384,13 +532,13 @@ export function apply(ctx, config = {}) {
     }
   })
 
-  // ---------------------------------------------------------------- tool_find
+  // ---------------------------------------------------------------- tool_discovery
 
   ctx.tools.register({
-    name: TOOL_FIND,
+    name: TOOL_DISCOVERY,
     description:
       'Discover tools that are not loaded by default. Every tool the model does not see is listed ' +
-      'in <available-tools-index> with a one-line summary; call tool_find with a name fragment or a ' +
+      'in <available-tools-index> with a one-line summary; call tool_discovery with a name fragment or a ' +
       'plain-language intent to inspect matches, then call it again with activate:true to load the ' +
       'tool into your declaration. Blocked tools never appear here.',
     parameters: {
@@ -418,22 +566,50 @@ export function apply(ctx, config = {}) {
     output: {
       schema: {
         type: 'object',
-        properties: { text: { type: 'string' } },
+        properties: {
+          text: { type: 'string' },
+          // 本次调用后的**全量**激活名单；只有真正激活时才有。
+          // 它不是给模型看的（render 只出 text），而是给 presentationMeta 做日志投影用，
+          // 满足宿主「携带状态的事件必须带改完之后完整状态」的硬规则。
+          activated: { type: 'array', items: { type: 'string' } },
+        },
         required: ['text'],
         additionalProperties: false,
       },
       render(_args, value) {
         return [{ type: 'text', text: value.text }]
       },
+      /**
+       * 把本次激活后的完整名单投影进 `tool/result.meta`，随会话日志落盘。
+       *
+       * 投影进来的 meta 由 {@link foldActivationEvent} 读回，从而让「激活」在
+       * 重启 / 恢复会话后依然有效。
+       *
+       * **返回值必须永远是合法 JSON**：宿主的执行管线会对投影结果做 lossless
+       * 快照（`snapshotJsonValue`），`undefined` 不在合法 JSON 集合里，会被判成
+       * `output.presentationMeta returned non-lossless JSON` 并把**整次工具调用**
+       * 变成无效输出（2026-11-14 线上踩过：凡是没激活的查询类调用全部报错）。
+       * 所以查询类调用返回**空名单**而不是 `undefined`——{@link foldActivationEvent}
+       * 见到空名单按「无变化」处理，语义不变。
+       *
+       * @param _args - 模型参数（这里不需要）。
+       * @param value - 校验通过的工具输出。
+       * @returns 投影对象（`{ tag, tools }`，`tools` 可能为空数组）。
+       */
+      presentationMeta(_args, value) {
+        const activated = value?.activated
+        const tools = Array.isArray(activated) ? activated.filter((item) => typeof item === 'string') : []
+        return { tag: ACTIVATION_META_TAG, tools: [...tools] }
+      },
     },
     async execute(args, execution) {
       const agent = execution.agent
-      if (agent === undefined || agent === null) throw new Error('tool_find 只能在 agent 会话里调用')
+      if (agent === undefined || agent === null) throw new Error('tool_discovery 只能在 agent 会话里调用')
       const policy = policyFor(agent)
       const candidates = discoverableSchemas(agent, policy)
       const wanted = typeof args.name === 'string' && args.name !== '' ? args.name : undefined
       const query = typeof args.query === 'string' ? args.query.trim() : ''
-      if (wanted === undefined && query === '') throw new Error('tool_find 需要 query 或 name')
+      if (wanted === undefined && query === '') throw new Error('tool_discovery 需要 query 或 name')
       const limit = clamp(Number(args.limit) || 10, 1, 20)
       const matches = wanted === undefined
         ? rank(candidates, query).slice(0, limit)
@@ -448,13 +624,17 @@ export function apply(ctx, config = {}) {
         if (target === undefined) {
           return { text: `需要更精确的 name：${matches.map((item) => item.name).join(' / ')}` }
         }
-        const sessionId = String(agent.id)
+        const sessionId = sessionIdOf(agent)
         const set = activations.get(sessionId) ?? new Set()
         set.add(target.name)
         activations.set(sessionId, set)
         // 激活后同一轮就把准入名单刷新，下一步的声明里才真的带上这个工具。
         syncAdmission(agent)
-        return { text: `Successfully activated tools: ${target.name}\n${target.name} — ${target.summary}` }
+        return {
+          text: `Successfully activated tools: ${target.name}\n${target.name} — ${target.summary}`,
+          // 全量名单（不是增量）：fold 直接采纳，last-write-wins。
+          activated: [...set],
+        }
       }
 
       const lines = [`Matched ${matches.length} discoverable tool(s)：`]
@@ -523,8 +703,14 @@ export function apply(ctx, config = {}) {
       const policy = agent === undefined && explicitWorkspace === undefined
         ? policyForGlobal()
         : policyForAgentOrPath(agent, workspacePath)
-      // 工具全集：全局视图 + 每个活 agent 的可见表。agent preset 把文件工具挂在
-      // agent 作用域上，只看全局视图会漏掉一大半，面板也就编辑不到它们。
+      // 工具全集：全局视图始终算一份；agent preset 把文件工具挂在 agent 作用域上，
+      // 只看全局视图会漏掉一大半，所以还要并上看得到的 agent 可见表。
+      //
+      // **作用域**：只有全局面板（不带任何参数）才并**所有**活 agent；工作区面板
+      // （带 sessionId / workspacePath）只并**同一工作区**的活 agent。曾经的实现一律
+      // 全并，导致在 A 项目会话里挂载的项目 MCP（如 /data/dongasai/emlogcl 的
+      // `mcp__emlog__*`）出现在 B 工作区（BevyRtsDemo）的面板里，还挂着「继承全局」
+      // 角标——那个工具在 B 工作区的会话里根本不存在，改它只会得到一个无效档位。
       const universe = new Map()
       const collect = (scopeAgent) => {
         let schemas = []
@@ -547,14 +733,27 @@ export function apply(ctx, config = {}) {
       } catch {
         liveSessions = []
       }
+      // 带了 sessionId 或 workspacePath 就是工作区视图：只并同工作区的 agent。
+      // 判定复用 `workspacePathOf`（与面板自己解析目标工作区同一套逻辑），
+      // 这样会话 cwd 是工作区子目录、或登记表里一对多时不会漏算/错算。
+      const scoped = sessionId !== undefined || explicitWorkspace !== undefined
       for (const session of liveSessions) {
         const liveAgent = ctx.agents.get(session.id)
-        if (liveAgent !== undefined) collect(liveAgent)
+        if (liveAgent === undefined) continue
+        if (scoped) {
+          const liveWorkspace = workspacePathOf(liveAgent)
+          if (workspacePath === undefined || liveWorkspace !== workspacePath) continue
+        }
+        collect(liveAgent)
       }
+      // 同名 agent 也可能没进 `list()`（登记表滞后），显式给了 agent 就务必算上它。
+      if (agent !== undefined) collect(agent)
       const tools = [...universe.values()]
         .map((schema) => ({
           name: schema.name,
           bucket: policy.bucketOf(schema.name),
+          // 这一档是「继承来的」还是「本工作区单独写的」——工作区面板据此挂角标。
+          origin: policy.originOf(schema.name),
           summary: summarize(schema.description, policy.summaryChars),
           source: sourceOf(schema.name),
         }))
@@ -637,9 +836,17 @@ export function apply(ctx, config = {}) {
       global,
       workspace: EMPTY_WORKSPACE,
       bucketOf(toolName) {
+        // 钉死的工具（tool_discovery）永远默认档：磁盘里写了 blocked、面板点了屏蔽都压不住。
+        if (PINNED.has(toolName)) return 'default'
         if (blocked.has(toolName)) return 'blocked'
         if (defaults.has(toolName)) return 'default'
         return 'discoverable'
+      },
+      originOf(toolName) {
+        if (PINNED.has(toolName)) return 'pinned'
+        if (blocked.has(toolName)) return 'global'
+        if (defaults.has(toolName)) return 'global'
+        return 'none'
       },
       budgetChars: global.indexBudgetChars,
       summaryChars: global.summaryChars,
@@ -658,13 +865,24 @@ export function apply(ctx, config = {}) {
     const workspace = readWorkspace(workspacePath)
     const blocked = new Set([...global.blockedTools, ...workspace.blocked])
     const defaults = new Set([...global.defaultTools, ...workspace.default])
+    const workspaceBlocked = new Set(workspace.blocked)
+    const workspaceDefault = new Set(workspace.default)
     return {
       global,
       workspace,
       bucketOf(toolName) {
+        // 钉死的工具（tool_discovery）永远默认档：磁盘里写了 blocked、面板点了屏蔽都压不住。
+        if (PINNED.has(toolName)) return 'default'
         if (blocked.has(toolName)) return 'blocked'
         if (defaults.has(toolName)) return 'default'
         return 'discoverable'
+      },
+      originOf(toolName) {
+        if (PINNED.has(toolName)) return 'pinned'
+        if (blocked.has(toolName)) return workspaceBlocked.has(toolName) ? 'workspace' : 'global'
+        if (workspaceDefault.has(toolName)) return 'workspace'
+        if (global.defaultTools.has(toolName)) return 'global'
+        return 'none'
       },
       budgetChars: workspace.indexBudgetChars ?? global.indexBudgetChars,
       summaryChars: workspace.summaryChars ?? global.summaryChars,
@@ -714,6 +932,78 @@ export function apply(ctx, config = {}) {
 }
 
 // ------------------------------------------------------------------ 纯函数
+
+/** 激活 projection 的空状态（冻结，避免调用方改到常量）。 */
+const EMPTY_ACTIVATION = Object.freeze({ tools: Object.freeze([]) })
+
+/**
+ * 激活 projection 的状态 schema。
+ *
+ * 宿主只用到 `.parse`（读 checkpoint 行时校验），所以这里手写一个最小实现而不引
+ * `zod`：本插件是零依赖的私有包，工作区里没有 `node_modules`，`import 'zod'` 会在
+ * 加载期就 `ERR_MODULE_NOT_FOUND`。
+ *
+ * 校验失败必须抛——registry 把抛出的 `parse` 当作「这行 checkpoint 不可用」，
+ * 会退回 `init` 重新 fold，正是我们要的降级路径。
+ */
+const activationStateSchema = {
+  /**
+   * 校验并归一化一份激活状态。
+   * @param value - 待校验值（可能来自 checkpoint 行）。
+   * @returns 归一化后的 `{ tools: string[] }`。
+   */
+  parse(value) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      throw new TypeError('tool-discovery:activation state must be an object')
+    }
+    const tools = value.tools
+    if (!Array.isArray(tools) || tools.some((item) => typeof item !== 'string')) {
+      throw new TypeError('tool-discovery:activation state.tools must be a string array')
+    }
+    return { tools: [...new Set(tools)] }
+  },
+}
+
+/**
+ * 激活 projection 的纯 fold：一条 `tool/result` 带着本插件的激活 meta 时，
+ * 直接采纳它携带的**全量**名单。
+ *
+ * 为什么是全量而不是增量：宿主有硬规则「携带状态的事件必须带改完之后完整的状态」，
+ * 所以 `presentationMeta` 写进 meta 的是激活后的完整名单，last-write-wins 即正确。
+ *
+ * @param state - 覆盖此前全部事件的状态。
+ * @param event - 下一条已提交的会话事件。
+ * @returns 下一个状态；与本 unit 无关的事件必须返回**同一个引用**（零下游工作）。
+ */
+function foldActivationEvent(state, event) {
+  if (event?.type !== 'tool/result') return state
+  const meta = event.data?.meta
+  if (meta === null || typeof meta !== 'object') return state
+  if (meta.tag !== ACTIVATION_META_TAG || !Array.isArray(meta.tools)) return state
+  const tools = meta.tools.filter((item) => typeof item === 'string')
+  if (tools.length === 0) return state
+  return { tools: [...new Set(tools)] }
+}
+
+/**
+ * 从一个 projection 状态里取激活名单。
+ * @param state - projection 状态，可为空。
+ * @returns 名字数组；状态不可用时返回空数组。
+ */
+function activationToolsOf(state) {
+  if (state === null || typeof state !== 'object' || !Array.isArray(state.tools)) return []
+  return state.tools.filter((item) => typeof item === 'string')
+}
+
+/**
+ * 从一个 agent 取会话 id。
+ * @param agent - 目标 agent，可为空。
+ * @returns 会话 id 字符串；没有 id 时 `undefined`。
+ */
+function sessionIdOf(agent) {
+  const id = agent?.id
+  return id === undefined ? undefined : String(id)
+}
 
 /** 空工作区策略（冻结，避免调用方改到常量）。 */
 const EMPTY_WORKSPACE = Object.freeze({
@@ -800,7 +1090,7 @@ function sourceByRule(name) {
 /** 已知内核工具（register 拦截未捕获时的兜底，避免误归「其他」）。 */
 const CORE_TOOLS = new Set([
   'read', 'write', 'edit', 'glob', 'grep', 'bash', 'todo_write',
-  'ask_user_question', 'skill', 'present', 'read_image', 'run_code', TOOL_FIND,
+  'ask_user_question', 'skill', 'present', 'read_image', 'run_code', TOOL_DISCOVERY,
 ])
 
 /** register 拦截标记，防止 HMR 重载时重复打补丁。 */
@@ -895,7 +1185,7 @@ function installAdmissionGating(ctx) {
     owner = Object.getPrototypeOf(owner)
   }
   if (original === null) {
-    return { installed: false, setAllowed() {}, setResolver() {}, forget() {}, restore() {} }
+    return { installed: false, setAllowed() {}, setResolver() {}, forget() {}, isRetired() { return false }, restore() {} }
   }
 
   /** `agent → Set<允许的工具名>`；没登记过的 agent 一律不收窄（失败开放）。 */
@@ -904,21 +1194,39 @@ function installAdmissionGating(ctx) {
   /** 已经被 forget 的 agent：闸门不再替它现算，保持「不再收窄」的失败开放语义。 */
   const retired = new WeakSet()
 
-  /** 惰性解析器：宿主先跑 `resolve` 后跑组装，第一个 step 只能在这里现算。 */
+  /** 惰性解析器：宿主先跑 `resolve` 后跑组装，准入名单只能在这里现算。 */
   let resolver
 
   const hooked = async function resolve(context) {
     const agent = context?.agent
-    // 宿主顺序是 resolve → assemble，第一次准入时 `allowed` 里还没有这个
-    // agent；不在这里现算，第一步就会把全部工具漏给模型。
-    if (agent !== undefined && !retired.has(agent) && !allowed.has(agent) && resolver !== undefined) resolver(agent)
+    // 宿主顺序是 resolve → assemble：本轮声明的工具面由 `resolve` 这一层定死，
+    // 组装要到它之后才跑。所以**每一次 resolve 都必须按当前策略现算**，不能
+    // 只在「第一次还没有名单」时算一次：
+    // ① `agent/created` 那一刻算出来的名单可能早于工作区策略落盘 / 早于插件注册
+    //    （2026-11-17 实测：会话创建 23 秒后策略文件才写好，第一步因此只拿到
+    //    12 个全局默认工具，gitea 全部缺席，直到第二步才补进来）；
+    // ② 名单陈旧还会让同一步的「索引段落」与「声明」互相对不上——索引按实时
+    //    注册表算，声明却按旧名单裁。
+    // 现算的代价只有一次读文件 + 一次 `schemas()`，每步一次，可忽略。
+    if (agent !== undefined && !retired.has(agent) && resolver !== undefined) {
+      try {
+        resolver(agent)
+      } catch {
+        /* 失败开放：算不出来就沿用上一轮名单，不让本轮请求失败 */
+      }
+    }
     const toolSet = await original.call(this, context)
-    const allow = agent === undefined ? undefined : allowed.get(agent)
-    if (allow === undefined) return toolSet
+    if (agent === undefined) return toolSet
+    // 名单在每次 `view()` 时现读，而不是在 `resolve()` 时闭包捕获：本轮声明要等
+    // `buildRequest` 调 `toolSet.view(agent)` 才定下来，中间还隔着一次组装；这期间
+    // 有插件注册新工具（`tools/change` → `syncAdmission` 换掉名单）就该当轮生效，
+    // 否则又退回「下一步才补上」。`allowed` 没登记时（`dispose` 后）原样放行。
     return {
       dispose: () => toolSet.dispose(),
       view(scope) {
         const visible = toolSet.view(scope)
+        const allow = allowed.get(agent)
+        if (allow === undefined) return visible
         const narrowed = new Map()
         for (const [name, definition] of visible) if (allow.has(name)) narrowed.set(name, definition)
         return narrowed
@@ -934,6 +1242,7 @@ function installAdmissionGating(ctx) {
     setAllowed(agent, names) { allowed.set(agent, names) },
     setResolver(fn) { resolver = fn },
     forget(agent) { allowed.delete(agent); retired.add(agent) },
+    isRetired(agent) { return retired.has(agent) },
     restore() {
       try {
         Object.defineProperty(owner, 'resolve', {
@@ -941,6 +1250,24 @@ function installAdmissionGating(ctx) {
         })
       } catch { /* 还原失败忽略 */ }
     },
+  }
+}
+
+/**
+ * 把 {@link PINNED} 里的工具「钉」在默认档：从屏蔽名单里摘掉，并确保它在默认名单里。
+ *
+ * 这是**写入侧**的校正：不管磁盘文件是谁写的、面板点了什么，落到的策略对象里
+ * 钉死工具永远是「默认档、不屏蔽」。读取侧的 `bucketOf` 还会再挡一层，双保险
+ * 是为了让面板显示（它读的就是归一化后的策略）与真实生效结果保持一致。
+ *
+ * @param defaultTools - 默认档集合（就地修改）。
+ * @param blockedTools - 屏蔽集合（就地修改）。
+ * @returns 无（两个入参都被就地改到位）。
+ */
+function pinReservedTools(defaultTools, blockedTools) {
+  for (const name of PINNED) {
+    blockedTools.delete(name)
+    defaultTools.add(name)
   }
 }
 
@@ -969,9 +1296,12 @@ function normalizeConfig(config) {
  */
 function normalizeGlobal(disk, base) {
   const source = isRecord(disk) ? disk : {}
+  const blockedTools = new Set(stringList(source.blockedTools, [...base.blockedTools]))
+  const defaultTools = new Set(stringList(source.defaultTools, [...base.defaultTools]))
+  pinReservedTools(defaultTools, blockedTools)
   return {
-    defaultTools: new Set(stringList(source.defaultTools, [...base.defaultTools])),
-    blockedTools: new Set(stringList(source.blockedTools, [...base.blockedTools])),
+    defaultTools,
+    blockedTools,
     indexBudgetChars: positiveInt(source.indexBudgetChars, base.indexBudgetChars),
     summaryChars: positiveInt(source.summaryChars, base.summaryChars),
   }
@@ -984,9 +1314,14 @@ function normalizeGlobal(disk, base) {
  */
 function normalizeWorkspace(disk) {
   const source = isRecord(disk) ? disk : {}
+  const blocked = stringList(source.blocked, [])
+  const defaults = stringList(source.default, [])
+  // 工作区层用 Set 做一次同样的钉子校正，再转回数组（保持「只存增量」的形状）。
+  const defaultSet = new Set(defaults)
+  pinReservedTools(defaultSet, new Set(blocked))
   return {
-    default: stringList(source.default, []),
-    blocked: stringList(source.blocked, []),
+    default: [...defaultSet],
+    blocked: blocked.filter((name) => !PINNED.has(name)),
     indexBudgetChars: optionalPositiveInt(source.indexBudgetChars),
     summaryChars: optionalPositiveInt(source.summaryChars),
   }
