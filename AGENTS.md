@@ -16,6 +16,9 @@
 | 2026-11-18T03:20:00+08:00 | 修「默认可用却不默认可用」+ 档位改称「默认可用」 | **用户报告**：工作区里明明标了默认可见，新会话第一步却看不到（`gitea_issue_*` 七个尤其明显，第二步才出现）。**根因两条**：① 准入名单只在 `agent/created` / `system-prompt/assemble` 时算，闸门里只有「第一次还没有名单」才现算——会话建好 23 秒后工作区策略才落盘时，第一步吃的是空策略算出的旧名单（实测 `request/header` 只带 12 个全局默认工具，7 个 gitea 全部缺席，第二步 `reason=change` 才补上）；② 名单在 `resolve()` 时被闭包捕获，之后注册的工具当轮读不到。**修法**：闸门改成**每次 `resolve` 都按当前策略现算**（失败开放 `catch` 后沿用上一轮），名单改在 `view()` 里现读而不是闭包捕获，并新增 `ctx.on('tools/change')` 监听把名单刷新到 `ctx.agents.list()` 的每个活 agent（跳过已 `forget` 的）。**同时**按用户要求把三档文案「默认可见」统一改称「默认可用」（`client.js` 12 处、`README.md` 3 处、`AGENTS.md` 5 处、两份探针断言）。**回归防线**：`probe/probe.mjs` 新增用例段 16（131 项），钉住「策略晚落盘」「注册晚到」「通知覆盖多个 agent」「`list()` 抛异常失败开放」「dispose 后不再收窄」五条路径 |
 | 2026-11-21T11:30:24+08:00 | 分组头提示 + 顶部折叠按钮 + 可发现配色 | 用户要求「分组内工具都是同一个可见状态时，给分组一个『默认可见』这样的提示」。在 `client.js` 分组头计数药丸后新增状态药丸：整组档位一致时显示「全部默认可用 / 全部可发现 / 全部屏蔽」（文案取 `BUCKETS` 展示名，沿用 11-18 已改称的「默认可用」），按语义色上色（默认可用成功色、屏蔽错误色；可发现按用户追加要求改深灰底白字）；混档与空组不挂，并补了分组头「本工作区 N」来源提示；顶部另加「全部收起 / 全部展开」按钮一键切换当前可见分组。**按草稿算**（`draft[name] ?? tool.bucket`），点行内开关或整组快捷设档后提示立刻更新，所见即所得。**回归防线**：`probe/client.mjs` 48 → 85 项（+37）：前 16 项覆盖三组合一挂、tooltip 带组大小、三种语义色、混档消失、改回一致恢复、整组设档实时更新、全局面板同样渲染；随后追加 21 项：①「本工作区 N」也挂分组头（按 `origin === workspace` 计数，全局面板不挂，沿用强调色与 tooltip）；②「全部可发现」按用户要求改**深灰底白字**——`--dsw-alias-brand-primary-invert` + `--dsw-alias-label-primary-foreground` 反转色对（主题包实测：浅色 #0f1115/#fff、深色 #f9fafb/#0f1115），探针按真实主题 CSS 解析亮度断言深灰(<100)+白字(>200)；③顶部「全部收起 / 全部展开」按钮的状态翻转与行渲染。五条变异验证均被抓住（提示计算恒 undefined / 混档判定改 false / 去掉分组来源提示 / 改错可发现底色 token / 折叠状态误判为全收起） |
 | 2026-11-18T12:10:00+08:00 | 修「别人的 MCP 工具窜进本工作区面板」 | **用户报告**：BevyRtsDemo 工作区的面板里冒出一整排 `mcp__emlog__*`（那是 `/data/dongasai/emlogcl` 的项目 MCP，由 `@dongasai/dsh-project-mcp` 挂在该项目**会话作用域**上）。**根因**：`GET /tool-discovery/data` 的工具全集一律并「**所有**活 agent 的可见表」（`d591d20` 引入，本意是让 agent preset 的文件工具能被编辑到），于是 A 项目会话作用域里的 MCP 工具被并进 B 工作区的面板，还挂着「继承全局」角标——那工具在 B 会话里根本不存在，改档位只是写进一个永不适用的名单。**修法**：数据面按视图分作用域——**不带参数的全局面板仍并全部活 agent**（保住原设计意图），**带 `sessionId` 或 `workspacePath` 的工作区视图只并同一工作区的活 agent**；同工作区判定复用 `workspacePathOf`（与面板解析目标工作区同一套逻辑，会话 cwd 是子目录、登记表一对多时都不会漏算），并额外无条件并上显式 `sessionId` 对应的 agent（`agents.list()` 滞后时也不漏）。**回归防线**：`probe/probe.mjs` 新增用例段 17（143 项，桩 `schemas(agent)` 支持 `agent.scopedTools` 模拟会话作用域 MCP），钉住「跨工作区不泄漏（正反两向）」「显式 workspacePath 结论一致」「全局面板仍是并集」「不在 list() 里的会话也并进来」四条，另跑两条变异验证（去掉 `scoped` 过滤 → 泄漏断言炸；去掉显式 agent 兜底 → list 滞后断言炸） |
+| 2026-12-04T18:20:00+08:00 | 「钉死」改为「入口工具可屏蔽」 | **用户要求**：`tool_discovery` 允许被设为「屏蔽」（此前被 `PINNED` 强行改回默认可用，面板点了保存、实际被 Host 摘掉）。经确认放开范围：**允许 `default` 与 `blocked`，永不允许 `discoverable`**——它一旦不进声明，模型就没有任何入口去激活别的工具。**改动**：① 常量 `PINNED` → `NEVER_DISCOVERABLE`（语义从「钉死默认档」改为「不允许落到可发现」），三处 `bucketOf` 改成 **blocked 优先**的判定顺序，`originOf` 同步对齐并删掉 `'pinned'` 来源（面板不再有「固定」角标）；② 写侧 `pinReservedTools` → `normalizeEntryTools`：屏蔽优先（在 blocked 里就从 default 摘掉），不再无条件补进 default，磁盘不留自相矛盾记录；③ `syncAdmission` 的 `RESERVED` 循环跳过「被屏蔽的入口工具」（否则屏蔽是假的），`run_code` 仍恒进；④ `buildIndex` 在入口工具被屏蔽时整段返回空串（索引里的工具只能靠它激活，它调不到了再列只会误导）；⑤ `client.js` 该行从「只读 `固定 · 默认可用`」改为「默认可用 / 屏蔽」两枚按钮 + 一枚 `入口` 说明，不提供「可发现」档，整组设为可发现时跳过。**回归防线**：`probe/probe.mjs` 用例段 15 整段重写（147 项），钉住「全局 / 工作区 / 插件配置三处 blocked 都真的让它从声明里消失」「guard 同步拒绝」「面板数据面 bucket=blocked 且 origin=workspace」「落盘保留屏蔽、不同时留默认」「从没有任何策略写过时兜底成默认可用」六条；`probe/client.mjs` 改 83 项，「入口工具可以设为屏蔽」「不提供可发现档」「入口说明 tooltip」「不再有固定角标」四条 |
+| 2026-12-05T01:15:00+08:00 | 新增「关闭自动发现」项目级总开关 | **用户要求**：项目级开关「关闭自动发现」，关掉后**整套按需发现停用、不再对上下文内容做发现处理、`tool_discovery` 工具消失**。**改动**：① 策略层新增 `autoDiscover`（全局底在 `cordis.patch.yml` 的 `config.autoDiscover`，磁盘 `global.json` 覆盖；工作区 `.dsh/tool-policy.json` 的 `autoDiscover` 覆盖全局，不写 = 跟随）；② 三处策略视图合并成纯函数 `makePolicyView`（消除三份 `bucketOf`/`originOf` 副本，判定顺序永远只有一套）；③ `autoDiscover === false` 时 `bucketOf` 把**入口工具与其余非默认可用工具一律判成 `blocked`**（入口工具先于默认名单判定：磁盘上可能还写着它默认可用，关掉后必须消失），`originOf` 新增来源 `auto-discover`；④ `buildIndex` 在关闭时直接返回空串——索引整段不生成，即「不再对上下文内容做发现处理」；⑤ guard 自动跟上（它只问 `bucketOf`）；⑥ 数据面新增 `autoDiscover: { enabled, origin, global, workspace }`，工作区层原值 `workspace.autoDiscover`；⑦ 写入路由在请求**没带** `autoDiscover` 时沿用磁盘原值——只改名单不会把开关静默重置；⑧ `client.js` 两个面板各一个开关（草稿与档位名单同一份保存），关闭态标题挂角标 + 提示条 + 档位/整组开关锁住（**锁跟数据面（磁盘生效值）走，不跟草稿**：只拨开关未保存时列表仍可编辑，避免用户在「看起来已关」的界面里改一批注定被开关语义盖掉的档位），行内来源角标多一种 `自动发现已关闭`（错误色虚线，与真屏蔽区分）；⑨ **关闭态保存不得拿合成档位推导 blocked**——那时所有非默认可用工具都显示成屏蔽，拿它回写会把每个可发现工具永久写进屏蔽名单（工作区屏蔽只能加不能解），所以关闭态一律回写磁盘原始名单。**回归防线**：`probe/probe.mjs` 147 → 176 项（新增用例段 18）：声明里 `tool_discovery` 与可发现工具都消失、默认可用档不受影响、索引整段为空、guard 三处一致、数据面开关状态/来源/行档位、跟随全局、工作区覆盖全局关闭、插件配置关闭、写入路由带/不带 `autoDiscover` 两种落盘、全局落盘不把屏蔽后的入口写回默认。`probe/client.mjs` 83 → 113 项（新增用例段 9）：开关文案与说明、点击后角标/提示条、**草稿态关闭时档位仍可编辑（磁盘未保存）、保存后按数据面锁住**、锁住时点档位不改草稿、保存体带 `autoDiscover:false`、数据面已关闭时的来源文案与角标、关闭态保存不吃合成档位。九条变异验证全部被抓住（索引不清空 / 关闭时桶不清 / 保存不沿用磁盘开关 / 面板保存不带开关 / guard 不拦 / 档位不锁 / 保存吃合成档位 / 工作区不覆盖全局） |
+| 2026-12-05T03:20:00+08:00 | 发版 v0.3.0 | `package.json` 版本 `0.2.0` → `0.3.0`（`0.2.0` 已在 npm 占用并保留给「入口工具可屏蔽 + 关闭自动发现」之前的形态）。附注 tag `v0.3.0`，内容跨 2026-12-04 ~ 12-05 两次改动：入口工具可屏蔽（`NEVER_DISCOVERABLE`）、关闭自动发现总开关（`autoDiscover`）。顺带把「相关文件清单」里过时的行数口径（约 1630 / 约 800 / 约 1140 / 约 660 / 38 / 34 / 207）全部换成实测值（1618 / 811 / 1123 / 647 / 41 / 42 / 231） |
 
 ---
 
@@ -38,8 +41,11 @@
 **只装了 discovery（本仓）**，activator 已于 2026-11-13 从 profile 摘除（`cordis.patch.yml` 里还留两段孤儿配置）。
 详见 [docs/vs-tool-activator.md](docs/vs-tool-activator.md)。
 
-> **硬约束**：`tool_discovery` 必须始终可见可调。activator 在 `filter` 与 `defer` 两种模式下
-> 都会让 `tool_discovery` 拿不到 schema，因此**不能与 activator 同时启用**。
+> **硬约束**：只要还要用「按需发现」这套机制，`tool_discovery` 就必须可见可调。activator 在 `filter` 与
+> `defer` 两种模式下都会让 `tool_discovery` 拿不到 schema，因此**不能与 activator 同时启用**。
+> 本插件自己允许把 `tool_discovery` 设成「屏蔽」——那是用户明确表态「不要按需发现了」，
+> 属于**有意关闭**，不是被别的插件挤掉；两种情况在面板上都看得出来（前者角标正常、后者
+> `admission.installed` / 档位会异常）。
 
 ---
 
@@ -137,23 +143,40 @@ graph TD
 默认可用 = 会话激活 ∪ 工作区 default ∪ 全局 defaultTools
 其余  = 可发现（discoverable）
 保留名 RESERVED = { tool_discovery, run_code }    （永不进过滤；run_code 是 PTC 传输层）
+
+总开关 autoDiscover = 工作区 .dsh/tool-policy.json 的 autoDiscover ?? 全局（config → global.json）
+  = false 时：索引段落整段不生成；入口工具与其余非默认可用工具一律判 blocked；默认可用档照旧
 ```
 
-**钉死（`PINNED`）**：`tool_discovery` 档位被固定为 `default`，**不允许改可见度**。它和 `RESERVED` 是两件事：
-`RESERVED` 是「不进索引、恒进准入」（把工具从可发现档挪走），`PINNED` 是「档位表达式本身被改写」，连屏蔽都拦不住。
-两道防线缺一不可：
+**总开关（`autoDiscover`，2026-12-05）**：三处策略视图已合并成纯函数 `makePolicyView`，判定顺序只有一份。
+关闭时 `bucketOf` 把 `NEVER_DISCOVERABLE` 的工具**先于**默认名单判成 `blocked`（磁盘上可能还写着它默认可用，
+关掉后必须消失），`originOf` 报 `auto-discover`；`buildIndex` 直接返回空串——不再对上下文内容做发现处理；
+guard 只问 `bucketOf`，因此自动跟上。写入路由在请求没带 `autoDiscover` 时沿用磁盘原值，
+面板在关闭态保存时**不得拿合成档位推导 blocked 名单**（否则会把每个可发现工具永久写进屏蔽名单）。
+
+**入口工具（`NEVER_DISCOVERABLE`）**：`tool_discovery` 是本插件入口，档位只允许 `default` 或 `blocked`，
+**不允许落到 `discoverable`**——它一旦不进声明，模型就没有任何入口去激活别的工具，「可发现」对它等于死档。
+**但屏蔽是允许的**（2026-12-04 用户拍板改掉原来的「钉死」语义：用户明确不想要按需发现入口时应当能关掉）。
+
+它和 `RESERVED` 是两件事：`RESERVED` 是「不进可发现索引」（索引对它没意义，`run_code` 同理），
+`NEVER_DISCOVERABLE` 是「兜底档位被改写」。两个常量都只含 `tool_discovery` 与（仅 RESERVED）`run_code`。
 
 | 防线 | 位置 | 作用 |
 | --- | --- | --- |
-| 写侧 | `pinReservedTools`（`normalizeGlobal` / `normalizeWorkspace` 里调） | 从 blocked 摘掉、补进 default —— 面板显示 = 生效结果，磁盘不留脏记录 |
-| 读侧 | 三处 `bucketOf` 首句 `if (PINNED.has(toolName)) return 'default'` | 就算某条策略路径绕过归一化，档位结论也不变 |
+| 读侧 | 三处 `bucketOf`：**先判 blocked**，再判 activated/defaults，最后 `NEVER_DISCOVERABLE` 兜底成 `default` | 屏蔽真的生效；没被任何层写过时也不会掉进可发现 |
+| 写侧 | `normalizeEntryTools`（`normalizeGlobal` / `normalizeWorkspace` 里调） | 屏蔽优先：屏蔽名单里有它就把它从默认名单摘掉，磁盘不留「两边都写」的自相矛盾记录 |
+| 准入 | `syncAdmission` 的 `RESERVED` 循环 | `NEVER_DISCOVERABLE` 命中且当前是屏蔽 → 跳过，不硬塞进声明（否则「屏蔽」是假的）；`run_code` 不受影响，恒进 |
+| 索引 | `buildIndex` 开头 | `tool_discovery` 被屏蔽时整段索引返回空串——索引里的工具只能靠它激活，它调不到了，列出来只会误导 |
 
-面板侧（`client.js`）有同名常量，该行渲染成 `固定 · 默认` 只读标记，三档开关与整组批量设档都跳过它。
-**新增钉死工具必须同步 `index.js` 与 `client.js` 的 `PINNED`**。
+面板侧（`client.js`）有同名常量：该行只渲染「默认可用 / 屏蔽」两枚按钮 + 一枚 `入口` 说明，
+不提供「可发现」，整组设为可发现时跳过它。
+**新增同类入口工具必须同步 `index.js` 与 `client.js` 的 `NEVER_DISCOVERABLE`**。
 
 **档位来源（`originOf`）**：三处 policy 视图（`policyFor` / `policyForGlobal` / `policyForAgentOrPath`）都提供
-`originOf(toolName) → 'pinned' | 'workspace' | 'session' | 'global' | 'none'`，数据面每行带 `origin`。
-工作区面板据此挂角标（`本工作区` / `继承全局` / `固定` / `会话`）。
+`originOf(toolName) → 'workspace' | 'session' | 'global' | 'none'`，数据面每行带 `origin`。
+工作区面板据此挂角标（`本工作区` / `继承全局` / `会话`）。
+> `'pinned'` 已随「钉死」语义一起移除：入口工具没被任何层写过时，来源如实报 `none`，
+> 不再编一个不存在的「固定」出来。
 
 > **硬约束**：`originOf` 的判定顺序必须与 `bucketOf` **逐条对齐**——档位怎么算出来，来源就怎么报。
 > 两者错位会出现「面板显示本工作区设置、实际生效的是全局屏蔽」这种误导（探针有用例专门钉这条）。
@@ -166,8 +189,8 @@ graph TD
 
 | 文件 | 结构 |
 | --- | --- |
-| `$DSH_HOME/tool-discovery/global.json` | `{ defaultTools: string[], blockedTools: string[], indexBudgetChars, summaryChars }` |
-| `<workspace>/.dsh/tool-policy.json` | `{ default: string[], blocked: string[], indexBudgetChars?, summaryChars? }`（只存增量） |
+| `$DSH_HOME/tool-discovery/global.json` | `{ defaultTools: string[], blockedTools: string[], autoDiscover: boolean, indexBudgetChars, summaryChars }` |
+| `<workspace>/.dsh/tool-policy.json` | `{ default: string[], blocked: string[], autoDiscover?: boolean, indexBudgetChars?, summaryChars? }`（只存增量；`autoDiscover` 不写 = 跟随全局） |
 
 写入走 `writeJsonAtomic`（临时文件 + `rename`），避免读到半个文件；写后作废 `(mtime,size)` 缓存戳。
 
@@ -259,13 +282,14 @@ host-only（不声明 `wire`，面板不该看到激活历史）：
 ### 交互约定
 
 - 每行一个工具，三档切换「默认 / 可发现 / 屏蔽」，草稿在内存，按「保存」落盘；
+- **「关闭自动发现」总开关**：两个面板标题栏下各一个（全局 = 底，工作区 = 覆盖）。关闭后标题挂 `自动发现已关闭` 角标、下方出现提示条；**数据面确认已关闭**（保存成功或本来就在磁盘上关着）时档位/整组开关全部 `disabled`（tooltip 解释原因），只拨开关未保存时列表仍可编辑（草稿切开关与档位名单同一份保存）；关闭态**行来源角标**多一种 `自动发现已关闭`（错误色虚线），与真写进屏蔽名单的行区分开；
 - 按供应商分组展示，分组头带「全部设为 默认/可发现/屏蔽」快捷开关（随保存落盘）；
 - **分组状态提示**：组内工具档位一致时，分组头计数药丸后挂一枚「全部默认可用 / 全部可发现 / 全部屏蔽」药丸（默认可用成功色、屏蔽错误色、**可发现深灰底白字**：`--dsw-alias-brand-primary-invert` 底 + `--dsw-alias-label-primary-foreground` 字，主题反转色对，深色主题自动翻成浅底深字），tooltip 带组大小与档位；混档与空组不挂。**按草稿算**（`draft[name] ?? tool.bucket`），点行内开关或整组批量设档后立刻更新，所见即所得；
 - **分组来源提示**：工作区面板分组头再挂一枚 `本工作区 N`（N = 本组 `origin === workspace` 的工具数），与行内来源角标同源；N=0 或全局面板不挂；
 - **顶部折叠按钮**：标题栏「全部收起 / 全部展开」一键切换当前可见分组；只要还有一个可见分组展开就显示「全部收起」，全收起后才变「全部展开」。收起时合并进已有 `collapsed`（不冲掉被过滤分组的折叠态），展开时清空。空列表时按钮禁用；
 - **档位文案**：三档显示为「默认可用 / 可发现 / 屏蔽」，每档带 tooltip 说明模型侧效果（可发现 = 只在提示词索引留一行；屏蔽 = 不注入提示词）；
-- **来源角标**：工作区面板每行右侧挂 `本工作区` / `继承全局` / `固定` / `会话`（读 Host 的 `origin` 字段，`own` 用强调色）；全局面板不挂（那里没有「继承」这回事）；
-- **钉死行只读**：`tool_discovery` 那行不渲染三档开关，显示 `固定 · 默认可用`，整组批量设档也跳过它；
+- **来源角标**：工作区面板每行右侧挂 `本工作区` / `继承全局` / `会话`（读 Host 的 `origin` 字段，`own` 用强调色）；全局面板不挂（那里没有「继承」这回事）；
+- **入口工具两档可选**：`tool_discovery` 那行只渲染「默认可用 / 屏蔽」两枚按钮 + 一枚 `入口` 说明（tooltip 讲清为什么不能可发现）；不渲染「可发现」档，整组设为可发现时跳过它；
 - **悬停高亮**：工具行与供应商分组头在鼠标悬停时换带底色的样式（单值 `hover` 状态 + `.12s` 过渡，同一时刻只高亮一个）；
   底色必须用 `--dsw-alias-interactive-bg-hover-accent`（**不要用 `bg-layer-1/2/3`**：浅色主题下那三个 token 全解析成纯白，悬停等于没画，2026-11-14 踩过）；
 - **工作区面板只跟当前会话**，无工作区切换下拉；无会话上下文时只读且保存被拒。
@@ -281,6 +305,7 @@ host-only（不声明 `wire`，面板不该看到激活历史）：
 | `defaultTools` | 12 个常用工具（含 `tool_discovery`） | 全局默认档；磁盘 `global.json` 覆盖它 |
 | `blockedTools` | `[]` | 全局屏蔽 |
 | `indexBudgetChars` | `4000` | 索引段落字符预算（超了先截摘要 → 再截行 → 最后只报数量） |
+| `autoDiscover` | `true` | 自动发现总开关的全局底；工作区文件里的 `autoDiscover` 覆盖它 |
 | `summaryChars` | `80` | 一行摘要字符上限 |
 | `workspacePolicyFile` | `.dsh/tool-policy.json` | 工作区策略文件相对路径 |
 
@@ -316,8 +341,8 @@ ln -s <本仓绝对路径> node_modules/@dongasai/dsh-tool-discovery
 ## 测试策略
 
 ```bash
-node probe/probe.mjs      # 143 项断言，全绿才可交付
-node probe/client.mjs     # 85 项断言：浏览器半边 UI 行为（文案/角标/悬停/只读/分组状态提示/分组来源提示/顶部折叠按钮）+ 悬停底色可见性
+node probe/probe.mjs      # 176 项断言，全绿才可交付
+node probe/client.mjs     # 113 项断言：浏览器半边 UI 行为（文案/角标/悬停/入口工具两档/分组状态提示/分组来源提示/顶部折叠按钮/关闭自动发现开关）+ 悬停底色可见性
 node probe/universe.mjs   # 真实工具全集分组模拟，打卡「其他」残留
 ```
 
@@ -326,14 +351,14 @@ node probe/universe.mjs   # 真实工具全集分组模拟，打卡「其他」�
 - `probe.mjs` 覆盖：默认档过滤、索引生成与截断、`tool_discovery` 检索与激活、屏蔽 guard、工作区覆盖、
   全局文件覆盖、两条面板路由、来源自动感知（含「先注册后挂钩」兜底）、步级准入闸
   （0.2.2 路径：放行/挡住/激活后进声明/工作区屏蔽/新 agent 首步收窄/全新会话首次 resolve/dispose 失败开放/老宿主降级）、
-  **`tool_discovery` 钉死默认档**（全局 / 工作区 / 插件配置三处 blocked 都压不住、面板数据面与落盘一致、索引不列它）、
+  **入口工具语义**（全局 / 工作区 / 插件配置三处 blocked 都真的把它从声明里摘掉、guard 同步拒绝、面板数据面与落盘一致、永不出现在可发现索引与可发现档）、
   以及激活持久化（projection 注册 / 全量 meta 投影 / fold 恢复 / 重启后自日志还原 / 无服务降级）。
 - 桩 ctx 的保真要求：`tools.resolve` 返回的 `toolSet.view(scope)` 必须按 `scope !== agent` 返回空 Map，
   `stepDeclarations` 必须先把组装跑一遍再看 view——照抄宿主的 `resolve → assemble` 顺序，否则测不到真实漏入口。
 
 `probe/client.mjs` 是**浏览器半边的对口探针**：给 `client.js` 造一个最小 React 桩
 （只实现 `createElement` / `useState` / `useRef` / `useEffect` / `useCallback` / `useMemo`），
-把面板的文案、来源角标、悬停高亮、钉死行只读、分组档位一致提示、分组来源提示、可发现档配色与顶部折叠按钮变成断言。
+把面板的文案、来源角标、悬停高亮、入口工具两档（无「可发现」）、分组档位一致提示、分组来源提示、可发现档配色与顶部折叠按钮变成断言。
 
 - 为什么不用真 React：profile 里没有 `react`（`require` 直接 MODULE_NOT_FOUND），
   为 UI 文案断言去装依赖不划算；
@@ -417,15 +442,15 @@ schema（`filter` 直接剔除、`defer` 打标记），所以**不能与 activa
 
 ## 相关文件清单
 
-- `index.js` — Host 半边（1549 行）
-- `client.js` — 浏览器半边（674 行）
-- `probe/probe.mjs` — 主探针（979 行，143 项断言，17 个用例段）
-- `probe/client.mjs` — 浏览器半边探针（React 桩，514 行 / 85 项断言）
+- `index.js` — Host 半边（1618 行；策略视图收敛为 `makePolicyView`，含 `autoDiscover` 总开关）
+- `client.js` — 浏览器半边（811 行；含「关闭自动发现」开关）
+- `probe/probe.mjs` — 主探针（1123 行，176 项断言，18 个用例段）
+- `probe/client.mjs` — 浏览器半边探针（React 桩，647 行 / 113 项断言）
 - `probe/universe.mjs` — 真实工具全集分组模拟（86 行）
 - `probe/universe-tools.json` — 工具名快照（109 个名字）
-- `cordis.patch.yml` — bundle patch 与默认配置（38 行）
-- `package.json` — bundle 元数据（34 行）
-- `README.md` — 面向用户的手册（202 行）
+- `cordis.patch.yml` — bundle patch 与默认配置（41 行）
+- `package.json` — bundle 元数据（42 行）
+- `README.md` — 面向用户的手册（231 行）
 - `LICENSE` — MIT
 - `icon.svg` — 面板图标
 - `.mcp.json` — 项目 MCP 声明（qbittorrent，与本插件无关）

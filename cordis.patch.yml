@@ -33,6 +33,9 @@
           - read_image
           - tool_discovery
         blockedTools: []
+        # 自动发现总开关的全局底；工作区 .dsh/tool-policy.json 的 autoDiscover 可覆盖它。
+        # 关掉后整套按需发现停用：不生成可发现索引、tool_discovery 本身也从声明里消失。
+        autoDiscover: true
         indexBudgetChars: 4000
         summaryChars: 80
         workspacePolicyFile: .dsh/tool-policy.json

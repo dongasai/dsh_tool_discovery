@@ -670,7 +670,7 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   check(legacyDeclared.includes('web_search'), '无 projection 时仍靠进程内集合生效')
 }
 
-// ---------------------------------------------------------------- 15. 档位来源角标（origin）
+// ---------------------------------------------------------------- 14. 档位来源角标（origin）
 {
   // 一个工具归「继承全局」、一个归「本工作区」、一个归「固定」、一个没有任何层写过（none）。
   const home = join(tmp, 'home')
@@ -699,7 +699,10 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   check(row('web_search')?.origin === 'global', '全局屏蔽的工具报「继承全局」')
   check(row('mcp__mail__send')?.origin === 'workspace', '本工作区提为默认的工具报「本工作区」')
   check(row('danger_tool')?.origin === 'workspace', '本工作区屏蔽的工具报「本工作区」')
-  check(row('tool_discovery')?.origin === 'pinned', '钉死工具报「固定」')
+  // 入口工具没被任何一层显式写过时，档位靠「不允许可发现」的兜底抬成默认可用，
+  // 来源如实报「没有任何层写过」= none，而不是编一个「固定」出来。
+  check(row('tool_discovery')?.origin === 'none', '入口工具兜底成默认可用，来源仍如实报 none')
+  check(row('tool_discovery')?.bucket === 'default', '入口工具兜底档位是默认可用（不会掉进可发现）')
   check(row('nope_tool') === undefined || row('nope_tool').origin === 'none', '未被任何层显式写过的工具归「none」兜底')
 
   // origin 必须与 bucket 自洽：origin=workspace 的那条，档位要真的由工作区决定。
@@ -728,10 +731,13 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   rmSync(join(home, 'tool-discovery', 'global.json'), { force: true })
 }
 
-// ---------------------------------------------------------------- 14. tool_discovery 钉死默认档
+// ---------------------------------------------------------- 15. 入口工具：可屏蔽，但永不落到「可发现」
 {
-  // ① 全局文件把 tool_discovery 写进 blocked：读侧 bucketOf 必须仍报 default，
-  //    归一化侧也必须把它从 blocked 摘掉（面板显示与真实生效要一致）。
+  // 语义（2026-12-04 用户拍板）：`tool_discovery` 允许被设为「屏蔽」，但**不允许**
+  // 被设成「可发现」——它一旦不进声明，模型就没有任何入口去激活别的工具。
+  // 所以：屏蔽照常生效（声明、索引、guard 三处都要消失）；可发现档被兜底成默认可用。
+  //
+  // ① 全局文件把 tool_discovery 写进 blocked：它必须真的从声明里消失。
   const home = join(tmp, 'home')
   mkdirSync(join(home, 'tool-discovery'), { recursive: true })
   writeFileSync(join(home, 'tool-discovery', 'global.json'), JSON.stringify({
@@ -741,22 +747,22 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   const ctx = boot({ stepAdmission: true })
   const agent = { id: 's16', session: { header: { cwd: join(tmp, 'ws-none') } } }
   const declared = await stepDeclarations(ctx, agent)
-  check(declared.includes('tool_discovery'), '全局 blocked 写 tool_discovery 也挡不住它（仍在声明里）')
-  check(!declared.includes('bash'), '同一个文件里被屏蔽的普通工具照常被挡（钉子只护自己）')
+  check(!declared.includes('tool_discovery'), '全局 blocked 写 tool_discovery 后它真的从声明里消失（屏蔽是真的）')
+  check(!declared.includes('bash'), '同一个文件里被屏蔽的普通工具照常被挡')
 
-  // 面板数据面：bucket 必须是 default、且不在 blockedTools 里。
+  // 面板数据面：bucket 必须是 blocked，且屏蔽名单里留着它（面板显示 = 生效结果）。
   const data = await callRoute(ctx.__.routes.get('/tool-discovery/data'), 'GET', '/tool-discovery/data')
   const row = data.body.tools.find((item) => item.name === 'tool_discovery')
-  check(row?.bucket === 'default', '面板把 tool_discovery 报成默认档')
-  check(!data.body.global.blockedTools.includes('tool_discovery'), '归一化后 blockedTools 里不再有 tool_discovery')
-  check(data.body.global.defaultTools.includes('tool_discovery'), '归一化后 defaultTools 里一定有 tool_discovery')
+  check(row?.bucket === 'blocked', '面板把被屏蔽的 tool_discovery 报成屏蔽档')
+  check(data.body.global.blockedTools.includes('tool_discovery'), '归一化后 blockedTools 里保留 tool_discovery（不再被摘掉）')
+  check(!data.body.global.defaultTools.includes('tool_discovery'), '归一化后 defaultTools 里不再有 tool_discovery（屏蔽优先）')
   check(data.body.counts.blocked === data.body.tools.filter((t) => t.bucket === 'blocked').length, '档位计数自洽')
 
-  // ② 执行闸也放行它（屏蔽判定读的是同一个 bucketOf）。
-  check(ctx.__.guards[0]({ name: 'tool_discovery', agent }) === undefined, 'guard 不拦 tool_discovery（即使写了 blocked）')
+  // ② 执行闸也拦它（屏蔽语义要求三处一致：声明 / 索引 / guard）。
+  check(ctx.__.guards[0]({ name: 'tool_discovery', agent }) !== undefined, 'guard 同样拦被屏蔽的 tool_discovery')
   check(ctx.__.guards[0]({ name: 'bash', agent }) !== undefined, 'guard 仍拦真被屏蔽的普通工具')
 
-  // ③ 工作区层同理：把 tool_discovery 写进工作区 blocked 也无效。
+  // ③ 工作区层同理。
   const ws = join(tmp, 'ws-pin')
   mkdirSync(join(ws, '.dsh'), { recursive: true })
   writeFileSync(join(ws, '.dsh', 'tool-policy.json'), JSON.stringify({
@@ -765,24 +771,31 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   const pinWs = boot({ stepAdmission: true })
   const wsAgent = { id: 's17', session: { header: { cwd: ws } } }
   const wsDeclared = await stepDeclarations(pinWs, wsAgent)
-  check(wsDeclared.includes('tool_discovery'), '工作区 blocked 写 tool_discovery 也挡不住它')
+  check(!wsDeclared.includes('tool_discovery'), '工作区 blocked 写 tool_discovery 同样让它从声明里消失')
   check(!wsDeclared.includes('danger_tool'), '工作区真屏蔽的工具照常被挡')
+  const wsData = await callRoute(
+    pinWs.__.routes.get('/tool-discovery/data'),
+    'GET',
+    `/tool-discovery/data?workspacePath=${encodeURIComponent(ws)}`,
+  )
+  const wsRow = wsData.body.tools.find((item) => item.name === 'tool_discovery')
+  check(wsRow?.origin === 'workspace', '被工作区屏蔽的 tool_discovery 来源报「本工作区」')
 
-  // ④ 索引段落永不列它（它是入口，不该出现在「没默认加载」的清单里）。
+  // ④ 入口被屏蔽时整段索引为空：索引里的工具只能靠 tool_discovery 激活，它调不到了，
+  //    再列一遍只会让模型看到一堆「有名字但拿不到」的条目。
   const index = pinWs.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent: wsAgent })
-  // 注意：索引的 header 文案本身就会提到「调 tool_discovery」，所以只能查**行条目**：
-  // 每条工具行都以 `- ` 开头，钉死工具不该出现在这些行里。
+  check(index === '', '入口工具被屏蔽时不输出可发现索引（整段为空）')
   const indexRows = index.split('\n').filter((line) => line.startsWith('- '))
-  check(!indexRows.some((line) => line.startsWith('- tool_discovery')), '钉死工具永不出现在可发现索引的工具行里')
+  check(!indexRows.some((line) => line.startsWith('- tool_discovery')), '入口工具永不出现在可发现索引的工具行里')
 
-  // ⑤ 插件配置侧（cordis.patch.yml 的 config）写进 blocked 同样无效。
+  // ⑤ 插件配置侧（cordis.patch.yml 的 config）写进 blocked 同样生效。
   const cfgCtx = makeCtx()
   apply(cfgCtx, { defaultTools: ['read'], blockedTools: ['tool_discovery'], indexBudgetChars: 2000, summaryChars: 40 })
   const cfgAgent = { id: 's18', session: { header: { cwd: join(tmp, 'ws-none') } } }
   const cfgDeclared = await stepDeclarations(cfgCtx, cfgAgent)
-  check(cfgDeclared.includes('tool_discovery'), '插件配置的 blockedTools 写它也挡不住')
+  check(!cfgDeclared.includes('tool_discovery'), '插件配置的 blockedTools 也能屏蔽它')
 
-  // ⑥ 面板路由写接口：即使 POST 一份含 tool_discovery 屏蔽的策略，落盘也不能是屏蔽态。
+  // ⑥ 面板路由写接口：POST 一份「屏蔽 tool_discovery」的策略，落盘必须如实保留。
   const route = ctx.__.routes.get('/tool-discovery/policy')
   await callRoute(route, 'POST', '/tool-discovery/policy', {
     scope: 'workspace',
@@ -790,8 +803,16 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
     value: { default: [], blocked: ['tool_discovery'] },
   })
   const disk = JSON.parse(readFileSync(join(ws, '.dsh', 'tool-policy.json'), 'utf8'))
-  check(!disk.blocked.includes('tool_discovery'), '面板写入的屏蔽名单落盘时被摘掉 tool_discovery')
-  check(disk.default.includes('tool_discovery'), '面板写入的默认名单落盘时被补上 tool_discovery')
+  check(disk.blocked.includes('tool_discovery'), '面板写入的屏蔽名单落盘时保留 tool_discovery')
+  check(!disk.default.includes('tool_discovery'), '落盘的默认名单里不会同时出现 tool_discovery（屏蔽优先）')
+
+  // ⑦ 三条入口都不会把它写进「可发现」：缺省、全局层、工作区层都兜底成默认可用。
+  rmSync(join(home, 'tool-discovery', 'global.json'), { force: true })
+  const bare = boot({ stepAdmission: true })
+  const bareAgent = { id: 's19-bare', session: { header: { cwd: join(tmp, 'ws-none') } } }
+  const bareData = await callRoute(bare.__.routes.get('/tool-discovery/data'), 'GET', '/tool-discovery/data')
+  const bareRow = bareData.body.tools.find((item) => item.name === 'tool_discovery')
+  check(bareRow?.bucket === 'default', '没有任何策略写过它时，档位兜底成默认可用（不会掉进可发现）')
 }
 
 rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
@@ -939,6 +960,129 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   })
   const lonerData = await callRoute(ctxLoner.__.routes.get('/tool-discovery/data'), 'GET', `/tool-discovery/data?sessionId=${loner.id}`)
   check(namesOf(lonerData.body).includes('loner_tool'), '不在 list() 里的会话按 sessionId 也并进来')
+}
+
+// ---------------------------------------------------------------- 18. 关闭自动发现（总开关）
+{
+  // 需求（2026-12-05）：项目级开关「关闭自动发现」。关掉后整套按需发现停用——
+  // 不再对上下文做发现处理、可发现索引整段消失、tool_discovery 工具本身也消失。
+  // 表里 → 声明里 → guard 三处都要一致，任何一处漏了都算「假关闭」。
+  const ws = join(tmp, 'ws-auto-off')
+  mkdirSync(join(ws, '.dsh'), { recursive: true })
+  // 先按开着的状态写一份「入口工具在默认档、web_search 在默认档」的策略，
+  // 模拟关掉之前用户就是这么用的（磁盘上还写着 tool_discovery 是默认可用）。
+  writeFileSync(join(ws, '.dsh', 'tool-policy.json'), JSON.stringify({
+    default: ['web_search'], blocked: [], autoDiscover: false,
+  }))
+  const ctx = boot({ stepAdmission: true })
+  const agent = { id: 's-auto-off', session: { header: { cwd: ws } } }
+  const declared = await stepDeclarations(ctx, agent)
+  check(!declared.includes('tool_discovery'), '关闭自动发现后 tool_discovery 真的从声明里消失')
+  check(!declared.includes('mcp__mail__send'), '关闭后原本可发现的工具也不进声明')
+  check(declared.includes('web_search'), '默认可用档的工具不受开关影响（不用发现也直接给）')
+  check(declared.includes('read') && declared.includes('bash'), '全局默认档照常可见')
+
+  // 索引段落整段不输出：不是「列得少」，是一个字都不加。
+  const index = ctx.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent })
+  check(index === '', '关闭后不再生成可发现索引（提示词里一个字都不加）')
+
+  // guard 同步拒绝：入口工具按屏蔽处理，普通可发现工具本来就不在声明里。
+  check(ctx.__.guards[0]({ name: 'tool_discovery', agent }) !== undefined, '关闭后 guard 拒绝 tool_discovery')
+  check(ctx.__.guards[0]({ name: 'mcp__mail__send', agent }) !== undefined, '关闭后 guard 拒绝原本可发现的工具')
+  check(ctx.__.guards[0]({ name: 'read', agent }) === undefined, '关闭后 guard 仍放行默认可用档')
+
+  // 面板数据面：开关状态与来源要如实给出；原本可发现的行报「自动发现已关闭」来源。
+  const data = await callRoute(
+    ctx.__.routes.get('/tool-discovery/data'),
+    'GET',
+    `/tool-discovery/data?workspacePath=${encodeURIComponent(ws)}`,
+  )
+  check(data.body.autoDiscover?.enabled === false, '数据面带生效的开关状态')
+  check(data.body.autoDiscover?.origin === 'workspace', '开关来源报「本工作区」')
+  check(data.body.workspace?.autoDiscover === false, '工作区层原值随数据面返回')
+  const row = (name) => data.body.tools.find((item) => item.name === name)
+  check(row('tool_discovery')?.bucket === 'blocked', '面板把关闭后的 tool_discovery 报成屏蔽')
+  check(row('tool_discovery')?.origin === 'auto-discover', '来源角标说明是开关关掉的（不是屏蔽名单）')
+  check(row('mcp__mail__send')?.bucket === 'blocked', '原本可发现的工具在关闭后也报屏蔽')
+  check(row('read')?.bucket === 'default', '默认可用档的档位不受影响')
+  check(row('read')?.origin === 'global', '默认可用档的来源仍按名单如实报')
+
+  // 工作区没写过 autoDiscover 时跟随全局：全局关 → 工作区视图也关。
+  rmSync(join(ws, '.dsh', 'tool-policy.json'), { force: true })
+  const home = join(tmp, 'home')
+  mkdirSync(join(home, 'tool-discovery'), { recursive: true })
+  writeFileSync(join(home, 'tool-discovery', 'global.json'), JSON.stringify({
+    defaultTools: ['read'],
+    blockedTools: [],
+    autoDiscover: false,
+  }))
+  const followCtx = boot({ stepAdmission: true })
+  const followAgent = { id: 's-auto-follow', session: { header: { cwd: join(tmp, 'ws-none') } } }
+  const followDeclared = await stepDeclarations(followCtx, followAgent)
+  check(!followDeclared.includes('tool_discovery'), '全局关闭自动发现时，没写的工作区同样关掉')
+  const followData = await callRoute(followCtx.__.routes.get('/tool-discovery/data'), 'GET', '/tool-discovery/data')
+  check(followData.body.autoDiscover?.origin === 'global', '跟随全局时来源报「全局」')
+
+  // 工作区可以显式打开，覆盖全局关闭：全局是底、工作区优先。
+  const wsOpen = join(tmp, 'ws-auto-open')
+  mkdirSync(join(wsOpen, '.dsh'), { recursive: true })
+  writeFileSync(join(wsOpen, '.dsh', 'tool-policy.json'), JSON.stringify({ default: [], blocked: [], autoDiscover: true }))
+  const openCtx = boot({ stepAdmission: true })
+  const openAgent = { id: 's-auto-open', session: { header: { cwd: wsOpen } } }
+  const openDeclared = await stepDeclarations(openCtx, openAgent)
+  check(openDeclared.includes('tool_discovery'), '工作区显式开启可以覆盖全局关闭（tool_discovery 回到声明里）')
+  const openIndex = openCtx.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent: openAgent })
+  check(openIndex.includes('<available-tools-index>'), '覆盖开启后索引段落照常生成')
+
+  // 插件配置侧（cordis.patch.yml 的 config）也能关：没写过的工作区跟着配置走。
+  rmSync(join(home, 'tool-discovery', 'global.json'), { force: true })
+  const cfgCtx = makeCtx()
+  apply(cfgCtx, { autoDiscover: false, indexBudgetChars: 2000, summaryChars: 40 })
+  const cfgAgent = { id: 's-auto-cfg', session: { header: { cwd: join(tmp, 'ws-none') } } }
+  const cfgDeclared = await stepDeclarations(cfgCtx, cfgAgent)
+  check(!cfgDeclared.includes('tool_discovery'), '插件配置 autoDiscover:false 同样生效')
+  const cfgIndex = cfgCtx.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent: cfgAgent })
+  check(cfgIndex === '', '插件配置关闭时索引整段为空')
+
+  // 写入路由：带 autoDiscover 落盘；**不带**时沿用磁盘上原来的值（改名单不能静默重置开关）。
+  const route = ctx.__.routes.get('/tool-discovery/policy')
+  const wsSwitch = join(tmp, 'ws-auto-route')
+  mkdirSync(wsSwitch, { recursive: true })
+  await callRoute(route, 'POST', '/tool-discovery/policy', {
+    scope: 'workspace',
+    workspacePath: wsSwitch,
+    value: { default: ['web_search'], blocked: [], autoDiscover: false },
+  })
+  const disk = JSON.parse(readFileSync(join(wsSwitch, '.dsh', 'tool-policy.json'), 'utf8'))
+  check(disk.autoDiscover === false, '面板写入的开关落盘（工作区）')
+  check(disk.default.includes('web_search'), '同一份写入的名单也落盘')
+  await callRoute(route, 'POST', '/tool-discovery/policy', {
+    scope: 'workspace',
+    workspacePath: wsSwitch,
+    value: { default: ['web_search'], blocked: ['danger_tool'] },
+  })
+  const again = JSON.parse(readFileSync(join(wsSwitch, '.dsh', 'tool-policy.json'), 'utf8'))
+  check(again.autoDiscover === false, '只改名单时不传 autoDiscover → 沿用磁盘上的关闭态（不被静默重置）')
+  check(again.blocked.includes('danger_tool'), '同一份写入的屏蔽名单照常落盘')
+
+  // 全局层同样：不带 autoDiscover 时沿用原值，不退回配置默认（true）。
+  rmSync(join(home, 'tool-discovery', 'global.json'), { force: true })
+  await callRoute(route, 'POST', '/tool-discovery/policy', {
+    scope: 'global',
+    value: { defaultTools: ['read'], blockedTools: [], autoDiscover: false },
+  })
+  const globalDisk = JSON.parse(readFileSync(join(home, 'tool-discovery', 'global.json'), 'utf8'))
+  check(globalDisk.autoDiscover === false, '面板写入的开关落盘（全局）')
+  await callRoute(route, 'POST', '/tool-discovery/policy', {
+    scope: 'global',
+    value: { defaultTools: ['read', 'bash'], blockedTools: [] },
+  })
+  const globalAgain = JSON.parse(readFileSync(join(home, 'tool-discovery', 'global.json'), 'utf8'))
+  check(globalAgain.autoDiscover === false, '全局只改名单时也沿用磁盘上的关闭态')
+  check(!globalAgain.defaultTools.includes('tool_discovery'), '全局落盘不会把屏蔽后的入口工具又写回默认名单')
+
+  rmSync(join(home, 'tool-discovery', 'global.json'), { force: true })
+  for (const dir of [ws, wsOpen, wsSwitch]) rmSync(join(dir, '.dsh'), { recursive: true, force: true })
 }
 
 /**

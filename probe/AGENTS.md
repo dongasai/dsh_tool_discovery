@@ -11,6 +11,9 @@
 | 2026-11-14T17:55:00+08:00 | 悬停底色可见性断言 | 38 → 48 项：① 悬停样式必须引用 `--dsw-alias-interactive-bg-*`，且不许出现 `--dsw-alias-bg-layer`；② 从主题包真 CSS（`DSH_THEME_CSS_PATH` / profile resolve / 本仓 node_modules 三路探测）解析 token 实色，断言浅色下悬停色 ≠ 面板底色、且不是纯白——这条直接钉住「浅色主题下 `bg-layer-2` = 纯白 = 悬停看不见」的历史 bug；③ 分组计数药丸底色必须与分组头常态底不同色（原两者同用 `bg-module-platform`，数字糊在分组头里看不见）。为此把 token 抽取正则从「只收 `--dsw-alias-*`」放宽到「收 `--dsw-*`」——`alias` 大量是 `var(--dsw-static-*)` 的别名，只收 alias 会让 `resolveToken` 在第二跳断掉而假失败 |
 | 2026-11-21T11:30:24+08:00 | 分组头提示 + 顶部折叠按钮 + 可发现配色断言 | `client.mjs` 48 → 85 项（+37）：三组各挂一枚状态药丸（「全部默认可用 / 全部可发现 / 全部屏蔽」）、tooltip 带组大小与档位、三种语义色 token；行内开关改成混档后提示消失、改回一致后恢复、整组快捷设档实时更新、全局面板同样渲染。前 16 项覆盖状态提示/混档/实时更新/全局面板；后 21 项钉住分组头「本工作区 N」（计数、tooltip、强调色、全局面板不挂）、「全部可发现」深灰底白字（token 名 + 从真主题 CSS 解析亮度：浅色底色 <100、文字 >200）以及顶部「全部收起 / 全部展开」：默认文案、全收起后所有分组头 `aria-expanded=false` 且无工具行、按钮翻转、全展开后恢复四行、只收起一个分组时不误判为全展开、全局面板同样有按钮。五条变异验证均被抓住：提示计算恒 `undefined`、混档判定改 `false`、去掉分组来源提示、改错可发现底色 token、折叠状态误判为全收起 |
 | 2026-11-18T12:10:00+08:00 | 新增用例段 17（面板工具全集作用域） | 143 项（+12）：桩 `schemas(agent)` 支持 `agent.scopedTools`，用来模拟「项目 MCP 只挂在某个会话作用域上」。断言带 `sessionId`/`workspacePath` 的工作区视图**只并同一工作区**的活 agent（正反两向都不泄漏 emlog ↔ Bevy 的会话作用域工具）、显式 `workspacePath` 与按 `sessionId` 结论一致、不带参数的全局面板仍是全部活 agent 的并集、不在 `agents.list()` 里的会话按 `sessionId` 也并进来。两条变异验证：删掉 `scoped` 过滤 → 泄漏断言失败；删掉显式 agent 兜底 → list 滞后断言失败 |
+| 2026-12-04T18:20:00+08:00 | 用例段 15 整段重写（入口工具可屏蔽） | Host 语义从「`tool_discovery` 钉死默认档」改为「可以是默认可用或屏蔽，永不可发现」，原用例段 14 的断言全部反过来：① 全局 / 工作区 / 插件配置三处 `blocked` 写 `tool_discovery` 现在**真的生效**——`stepDeclarations` 里它必须消失；② guard 同步拒绝（三处一致才算屏蔽）；③ 面板数据面 `bucket === 'blocked'`、`blockedTools` 保留它、`defaultTools` 不再有它、工作区视图 `origin === 'workspace'`；④ 路由 POST 一份含它的屏蔽名单，落盘保留屏蔽且不同时写进默认；⑤ 从没有任何策略写过它时兜底成 `default`（不会掉进可发现），来源如实报 `none`；⑥ 索引工具行永不列它。段号顺延（旧 15 → 14，旧 16 → 16、17 → 17 不变）。`client.mjs` 85 → 83 项：钉死行只读改为「入口工具两档」——断言有「默认可用」「屏蔽」、**没有**「可发现」、挂「入口」说明且 tooltip 讲清原因、不再有「固定」角标。三份探针全绿 |
+| 2026-12-05T01:15:00+08:00 | 新增用例段 18（关闭自动发现） | `probe.mjs` 147 → 176 项：声明里 `tool_discovery` 与非默认可用工具都消失、默认可用档不受影响、索引段落整段为空（`''`，不是「列得少」）、guard 三处一致拒绝、数据面 `autoDiscover.enabled/origin` 与行 `origin=auto-discover`、工作区未写时跟随全局、工作区显式开启覆盖全局关闭、插件配置 `autoDiscover:false` 同样生效、写入路由带/不带 `autoDiscover` 两种落盘（不带时沿用磁盘原值）、全局落盘不把屏蔽后的入口写回默认。`client.mjs` 83 → 113 项（用例段 9）：开关文案与说明、点击后角标/提示条、草稿态关闭时档位仍可编辑（磁盘未保存）、数据面关闭时档位与整组开关锁住且 tooltip 解释原因、锁住时点档位不改草稿、保存体带 `autoDiscover:false`、数据面已关闭时的来源文案与「自动发现已关闭」角标（错误色）、关闭态保存不吃合成档位（不把开关造成的屏蔽写进 blocked 名单）。八条变异验证：删索引清空 / 关闭时桶不清 / 写入不沿用磁盘开关 / 面板保存不带开关 / guard 不拦 / 档位不锁 / 保存吃合成档位 / 工作区不覆盖全局 |
+| 2026-12-05T03:20:00+08:00 | 发版 v0.3.0（行数口径校正） | 两份探针断言数随 12-04 / 12-05 两次改动落到 176 / 113；「相关文件清单」的**估算**行数（约 680 行）换成实测 `647` 行，与根 `AGENTS.md` 同一份数字对齐 |
 
 ---
 
@@ -23,15 +26,15 @@
 另有两个**确定性核查脚本**：
 
 - `client.mjs`：给 `client.js` 造一个最小 React 桩，把面板的文案、来源角标、悬停高亮、
-  钉死行只读、分组档位一致提示、分组来源提示、可发现档配色与顶部折叠按钮变成可回归断言（真 React 装不上——profile 里没有 `react`）；
+  入口工具两档（无「可发现」）、分组档位一致提示、分组来源提示、可发现档配色与顶部折叠按钮变成可回归断言（真 React 装不上——profile 里没有 `react`）；
 - `universe.mjs`：用真实工具名快照模拟「所有插件都先于本插件注册」的最坏情形，
   打印面板会看到的供应商分组，看哪些工具还落「其他」。
 
 ## 入口与启动
 
 ```bash
-node probe/probe.mjs      # Host 半边主探针，143 项断言，末尾打印 "probe: 143 项全部通过"
-node probe/client.mjs     # 浏览器半边探针，85 项断言，末尾打印 "client probe: 85 项全部通过"
+node probe/probe.mjs      # Host 半边主探针，176 项断言，末尾打印 "probe: 176 项全部通过"
+node probe/client.mjs     # 浏览器半边探针，113 项断言，末尾打印 "client probe: 113 项全部通过"
 node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他」残留
 ```
 
@@ -57,7 +60,7 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 | `makeProjectionService()` / `makeSession(cwd)` | `probe.mjs` 用例 13 | 最小 session-projection 桩与可 append 事件的桩会话 |
 | `makeCtx(tools)` / `universe()` | `universe.mjs` | 只给面板路由的最小上下文 / 快照+缺省内核工具去重 |
 
-## 测试覆盖（`probe.mjs` 的 17 个用例段）
+## 测试覆盖（`probe.mjs` 的 18 个用例段）
 
 | # | 段 | 覆盖点 |
 | --- | --- | --- |
@@ -74,10 +77,11 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 | 11 | 步级准入闸（0.2.2） | 放行默认档、挡可发现、只放默认+保留名（`length === 3`）、注册表不收窄、激活后下一步进声明、跨会话隔离 |
 | 12 | 准入闸 × 屏蔽 / 子代理 / 降级 | 屏蔽的默认档不进声明、`agent/created` 首步前即收窄、`dispose` 后失败开放、面板报 `installed:true`、全新会话首次 `resolve` 即收窄、老宿主退回瀑布且报 `installed:false` |
 | 13 | 激活持久化（session projection） | 有成对断言：`sessionProjections` 在场时 `inject` 回调执行并注册 unit、激活输出带全量 `activated`、`presentationMeta` 打标签且查询类调用投影空名单、fold 从 `tool/result.meta` 还原、无关事件返回同引用、**新进程（内存空）靠日志 fold 仍让工具进声明**、无服务时 `inject` 挂起且退回纯内存 |
-| 14 | `tool_discovery` 钉死默认档 | 全局 / 工作区 / 插件配置三处 blocked 都压不住、面板数据面与落盘一致、索引工具行不列它 |
-| 15 | 档位来源角标（origin） | 全局 / 本工作区 / 固定 / 会话 / none 五种来源各一条，并验证 origin 与 bucket 逐条自洽 |
+| 14 | 档位来源角标（origin） | 全局 / 本工作区 / 会话 / none 四种来源各一条，并验证 origin 与 bucket 逐条自洽 |
+| 15 | 入口工具语义（可屏蔽，永不「可发现」） | 全局 / 工作区 / 插件配置三处 blocked 都真的让 `tool_discovery` 从声明里消失、guard 同步拒绝、面板数据面 `bucket=blocked` 且 `origin=workspace`、落盘保留屏蔽且不同时留默认、索引工具行不列它、没被任何层写过时兜底成默认可用 |
 | 16 | 名单新鲜度（默认可用的真含义） | 「策略晚落盘」：`agent/created` 之后才写工作区策略，下一次 `resolve` 就按新策略算（不吃旧名单）；「注册晚到」：`resolve` 之后才注册的工具，在**同一个** toolSet 的 `view()` 里就可见；`tools/change` 要刷新到 `agents.list()` 里的每个 agent；`list()` 抛异常时失败开放；`dispose` 过的 agent 不因 `tools/change` 被重新收窄 |
 | 17 | 面板工具全集作用域 | 工作区视图只并同工作区的活 agent（跨工作区会话作用域工具双向不泄漏）、显式 `workspacePath` 同结论、全局面板仍并全部活 agent、`list()` 滞后的会话按 `sessionId` 也并进来 |
+| 18 | 关闭自动发现（总开关） | 关掉后 `tool_discovery` 与非默认可用工具真的从声明消失、索引段落整段为空、guard 三处一致、默认可用档不受影响、数据面开关状态与来源、工作区跟随/覆盖全局、插件配置关闭、写入路由带与不带 `autoDiscover` 的落盘语义 |
 
 `probe.mjs` 的 `TOOLS` 假表：`read` / `bash` / `web_search` / `mcp__mail__send` / `danger_tool`。
 
@@ -94,7 +98,8 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 
 无持久数据。运行期只写 `probe/.tmp/` 下的：
 
-- `home/tool-discovery/global.json`（用例 6 写、用例 7 删）
+- `home/tool-discovery/global.json`（用例 6 写、用例 7 删、用例 18 反复写删）
+- `ws-auto-off/`、`ws-auto-open/`、`ws-auto-route/` 的 `.dsh/tool-policy.json`（用例 18；段尾自行清理）
 - `ws-block/.dsh/tool-policy.json`、`ws-default/.dsh/tool-policy.json`、`ws-step-block/.dsh/tool-policy.json`
 - `ws-route/.dsh/tool-policy.json`（用例 8 由路由写入）
 
@@ -122,7 +127,7 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 ### 改了 `client.js` 之后跑什么
 
 `node probe/client.mjs`。它用最小 React 桩（`useState` setter 同步落值）渲染面板，
-断言三档文案、来源角标（含全局面板不挂）、悬停事件接线与样式切换、钉死行只读、分组档位一致提示（含混档消失与实时更新）、分组来源提示、可发现档深灰底白字（真主题实色亮度）、顶部全部收起/展开按钮的状态翻转与行渲染。
+断言三档文案、来源角标（含全局面板不挂）、悬停事件接线与样式切换、入口工具两档（有「屏蔽」无「可发现」）、分组档位一致提示（含混档消失与实时更新）、分组来源提示、可发现档深灰底白字（真主题实色亮度）、顶部全部收起/展开按钮的状态翻转与行渲染。
 
 桩不跑真实 DOM，所以**视觉层**（底色深浅、`.12s` 过渡、sticky 分组头）仍只能 GUI 肉眼验。
 
@@ -143,8 +148,8 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 
 ## 相关文件清单
 
-- `probe/probe.mjs` — Host 半边主探针（979 行，143 项断言，17 个用例段）
-- `probe/client.mjs` — 浏览器半边探针（最小 React 桩，514 行 / 85 项断言）
+- `probe/probe.mjs` — Host 半边主探针（1123 行，176 项断言，18 个用例段）
+- `probe/client.mjs` — 浏览器半边探针（最小 React 桩，647 行 / 113 项断言）
 - `probe/universe.mjs` — 工具全集分组模拟（86 行）
 - `probe/universe-tools.json` — 工具名快照（109 项）
 - `probe/.tmp/` — 运行期临时产物（忽略，不提交）

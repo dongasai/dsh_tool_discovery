@@ -1,6 +1,6 @@
 /**
  * 浏览器半边探针：给 `client.js` 里的面板组件造一个最小 React 桩，把
- * 「文案 / 角标 / 悬停高亮 / 钉死行只读」这些只能靠肉眼验的 UI 行为变成断言。
+ * 「文案 / 角标 / 悬停高亮 / 入口工具两档」这些只能靠肉眼验的 UI 行为变成断言。
  *
  * 运行：`node probe/client.mjs`
  *
@@ -113,7 +113,7 @@ function fixtureData() {
     tools: [
       { name: 'read', bucket: 'default', origin: 'global', summary: '读文件', source: { id: 'core', kind: 'local', label: '内核' } },
       { name: 'mcp__mail__send', bucket: 'default', origin: 'workspace', summary: '发信', source: { id: 'mcp:mail', kind: 'mcp', server: 'mail', label: 'MCP · mail' } },
-      { name: 'tool_discovery', bucket: 'default', origin: 'pinned', summary: '按需发现并激活工具', source: { id: 'core', kind: 'local', label: '内核' } },
+      { name: 'tool_discovery', bucket: 'default', origin: 'global', summary: '按需发现并激活工具', source: { id: 'core', kind: 'local', label: '内核' } },
       { name: 'web_search', bucket: 'blocked', origin: 'workspace', summary: '检索公开网页', source: { id: 'web', kind: 'local', label: '官方 web' } },
     ],
   }
@@ -353,16 +353,26 @@ async function renderPanel(panel, stub, props) {
   check(badges.length === 4, '每行一枚来源角标')
   check(badgeLabels.includes('继承全局'), '角标含「继承全局」')
   check(badgeLabels.includes('本工作区'), '角标含「本工作区」')
-  check(badgeLabels.includes('固定'), '角标含「固定」')
+  check(!badgeLabels.includes('固定'), '不再有「固定」角标（入口工具现在允许屏蔽，来源如实报继承/本工作区）')
   const ownBadge = badges.find((badge) => badge.children?.[0] === '本工作区')
   check(ownBadge?.props?.style?.border?.includes('--dsw-alias-state-business-primary') === true, '本工作区角标用强调色（业务主色 token）')
 
-  // ---------------------------------------------------------------- 6. 钉死行只读
-  const pinnedRow = rows.find((row) => row.children.find((child) => child?.props?.style?.fontFamily?.includes('monospace'))?.children?.[0] === 'tool_discovery')
-  const pinnedMark = pinnedRow?.children.find((child) => child?.children?.[0] === '固定 · 默认可用')
-  check(pinnedMark !== undefined, '钉死行显示「固定 · 默认可用」只读标记')
-  const pinnedButtons = pinnedRow?.children.filter((child) => typeof child?.props?.['aria-label'] === 'string' && child.props['aria-label'].includes('设为'))
-  check(pinnedButtons === undefined || pinnedButtons.length === 0, '钉死行不渲染三档开关')
+  // ---------------------------------------------------------------- 6. 入口工具两档可选
+  //
+  // 2026-12-04 用户拍板：tool_discovery 允许被「屏蔽」，但不允许设成「可发现」
+  // （它一旦不进声明，模型就没有任何入口去激活别的工具）。所以那行渲染
+  // 「默认可用 / 屏蔽」两档 + 一枚「入口」说明，「可发现」开关不出现。
+  const entryRow = rows.find((row) => row.children.find((child) => child?.props?.style?.fontFamily?.includes('monospace'))?.children?.[0] === 'tool_discovery')
+  const entryButtons = entryRow === undefined ? [] : stub.walk(entryRow).filter((node) => typeof node?.props?.['aria-label'] === 'string' && node.props['aria-label'].includes('设为'))
+  const entryLabels = entryButtons.map((button) => button.children?.[0])
+  check(entryLabels.includes('默认可用'), '入口工具可以设为「默认可用」')
+  check(entryLabels.includes('屏蔽'), '入口工具可以设为「屏蔽」')
+  check(!entryLabels.includes('可发现'), '入口工具不提供「可发现」档（否则它自己就调不到了）')
+  const entryMark = entryRow === undefined
+    ? undefined
+    : stub.walk(entryRow).find((node) => node?.children?.[0] === '入口')
+  check(entryMark !== undefined, '入口工具旁挂一枚「入口」说明')
+  check(entryMark?.props?.title?.includes('不能设为可发现') === true, '「入口」说明的 tooltip 讲清为什么不能可发现')
 
   // ---------------------------------------------------------------- 7. 计数栏
   const counts = nodes.find((node) => typeof node.children?.[0] === 'string' && node.children[0].startsWith('共 '))
@@ -509,6 +519,129 @@ async function renderPanel(panel, stub, props) {
   const toggleAll = nodes.find((node) => typeof node.props?.['aria-label'] === 'string'
     && (node.props['aria-label'] === '收起所有分组' || node.props['aria-label'] === '展开所有分组'))
   check(toggleAll?.children?.[0] === '全部收起', '全局面板顶部同样有「全部收起」按钮')
+}
+
+// ---------------------------------------------------------------- 9. 关闭自动发现开关
+{
+  // 需求（2026-12-05）：项目级开关「关闭自动发现」。面板要能切、保存要带上它，
+  // 关闭态下档位列表要锁住（那时档位由开关决定，逐个改没有意义）。
+  const { workspacePanel, stub } = loadPanels()
+  const requests = []
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url, body: options?.body === undefined ? undefined : JSON.parse(options.body) })
+    return { json: async () => fixtureData() }
+  }
+  const rendered = await renderPanel(workspacePanel, stub, { sessionId: 's-probe' })
+  const innerPanel = rendered.panel
+  const innerProps = rendered.props
+
+  /** 取开关那一行（按 aria-label 认）。 */
+  const switchButton = (t) => stub.walk(t).find((node) => typeof node.props?.['aria-label'] === 'string'
+    && node.props['aria-label'].startsWith('切换关闭自动发现'))
+  const offBanner = (t) => stub.walk(t).find((node) => typeof node.children?.[0] === 'string'
+    && node.children[0].startsWith('自动发现已关闭：'))
+
+  const button = switchButton(rendered.tree)
+  check(button !== undefined, '面板顶部有「关闭自动发现」开关')
+  check(button?.children?.[0] === '已开启', '默认状态下开关显示「已开启」')
+  const stateText = stub.walk(rendered.tree).find((node) => typeof node.children?.[0] === 'string'
+    && node.children[0].startsWith('开启中：'))
+  check(stateText !== undefined, '默认状态下开关旁说明「开启中」及其效果')
+  check(stateText?.props?.title?.includes('tool_discovery 工具本身也随之消失') === true, '开关说明讲清关掉后 tool_discovery 会消失')
+  check(offBanner(rendered.tree) === undefined, '默认状态不显示关闭提示条')
+  // 行内档位按钮（排除分组头的「把本供应商全部工具设为…」快捷开关）。
+  const bucketButtons = (t) => stub.walk(t).filter((node) => typeof node.props?.['aria-label'] === 'string'
+    && node.props['aria-label'].includes('设为')
+    && !node.props['aria-label'].startsWith('把本供应商'))
+  check(bucketButtons(rendered.tree).every((item) => item.props.disabled !== true), '开启时档位按钮可点')
+
+  // 点开关 → 草稿变「关」：标题挂角标、说明条出现、档位列表锁住。
+  button.props.onClick()
+  const offTree = stub.render(innerPanel, innerProps).tree
+  check(switchButton(offTree)?.children?.[0] === '已关闭', '点开关后显示「已关闭」')
+  const offState = stub.walk(offTree).find((node) => typeof node.children?.[0] === 'string'
+    && node.children[0].startsWith('已关闭'))
+  check(offState?.props?.title?.includes('不再生成可发现索引') === true, '关闭态的说明给出后果')
+  check(offBanner(offTree) !== undefined, '关闭态显示提示条（说明索引与 tool_discovery 都没了）')
+  check(offBanner(offTree).children[0].includes('tool_discovery 也不会出现在声明里'), '提示条讲清 tool_discovery 不再进声明')
+  const offTitleMark = stub.walk(offTree).find((node) => node.children?.[0] === '自动发现已关闭')
+  check(offTitleMark !== undefined, '关闭态标题栏挂一枚「自动发现已关闭」角标')
+  // 只拨开关、还没保存时，磁盘上的状态仍是「开」，列表照旧可编辑（保存后重新拉数据才锁）。
+  const quickButtons = (t) => stub.walk(t).filter((node) => typeof node.props?.['aria-label'] === 'string'
+    && node.props['aria-label'].startsWith('把本供应商全部工具设为'))
+  check(bucketButtons(offTree).every((item) => item.props.disabled !== true), '草稿态关闭时档位仍可编辑（磁盘未保存）')
+  check(quickButtons(offTree).every((item) => item.props.disabled !== true), '草稿态关闭时整组快捷设档仍可编辑')
+  const stillOffTree = offTree
+
+  // 保存：请求体带上 autoDiscover:false，名单照常带。
+  const saveButton = stub.walk(stillOffTree).find((node) => typeof node.children?.[0] === 'string'
+    && (node.children[0] === '保存' || node.children[0] === '保存中…'))
+  check(saveButton !== undefined, '有关闭态下的保存按钮')
+  saveButton.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const posted = requests.filter((item) => item.body !== undefined).pop()
+  check(posted?.body?.scope === 'workspace', '保存发到工作区作用域')
+  check(posted?.body?.value?.autoDiscover === false, '保存请求体带上 autoDiscover:false')
+  check(Array.isArray(posted?.body?.value?.default) && posted.body.value.default.includes('mcp__mail__send'), '同一份请求仍带档位名单')
+
+  // 数据面说「已关闭」（比如另一个会话刚关掉、或刷新后）：行锁住 + 状态文案说明是谁关的。
+  const closedData = () => ({
+    ...fixtureData(),
+    autoDiscover: { enabled: false, origin: 'workspace', global: true, workspace: false },
+    // 关闭态下原本「可发现」的行会报 bucket=blocked + origin=auto-discover（面板据此区分
+    // 「开关关掉的」与「真写进屏蔽名单的」）。这里把 web_search 从「屏蔽名单」改成这种来源，
+    // 再补一条**磁盘屏蔽名单里没有**的 row（later_tool）：保存时若拿合成档位推导屏蔽名单，
+    // 它就会被误写进 blocked（工作区屏蔽只能加不能解，这条污染是永久的）。
+    tools: [
+      ...fixtureData().tools.map((tool) => tool.name === 'web_search'
+        ? { ...tool, bucket: 'blocked', origin: 'auto-discover' }
+        : tool),
+      { name: 'later_tool', bucket: 'blocked', origin: 'auto-discover', summary: '原本可发现', source: { id: 'other', kind: 'local', label: '其他' } },
+    ],
+  })
+  const { workspacePanel: wp2, stub: stub2 } = loadPanels()
+  globalThis.fetch = async () => ({ json: async () => closedData() })
+  const closed = await renderPanel(wp2, stub2, { sessionId: 's-probe' })
+  check(switchButton(closed.tree)?.children?.[0] === '已关闭', '数据面报告已关闭时开关显示「已关闭」')
+  const closedState = stub2.walk(closed.tree).find((node) => typeof node.children?.[0] === 'string'
+    && node.children[0].startsWith('已关闭（'))
+  check(closedState?.children?.[0]?.includes('本工作区关闭') === true, '数据面关闭来源是工作区时说明「本工作区关闭」')
+  check(bucketButtons(closed.tree).every((item) => item.props.disabled === true), '数据面已关闭时档位锁住')
+  check(bucketButtons(closed.tree).every((item) => item.props.title?.includes('关闭后整套按需发现停用') === true), '锁住的档位按钮 tooltip 解释原因')
+  const closedQuick = (t) => stub2.walk(t).filter((node) => typeof node.props?.['aria-label'] === 'string'
+    && node.props['aria-label'].startsWith('把本供应商全部工具设为'))
+  check(closedQuick(closed.tree).every((item) => item.props.disabled === true), '数据面已关闭时整组快捷设档也锁住')
+  // 锁住时点档位不改草稿：再渲染一轮，档位仍按数据面（web_search 仍是 blocked）。
+  bucketButtons(closed.tree)[0].props.onClick({ stopPropagation() {} })
+  const stillClosed = stub2.render(closed.panel, closed.props).tree
+  check(bucketButtons(stillClosed).every((item) => item.props.disabled === true), '锁住时点档位不改草稿（重渲染后仍锁住）')
+  const autoPill = stub2.walk(closed.tree).find((node) => typeof node.props?.['aria-label'] === 'string'
+    && node.props['aria-label'].startsWith('档位来源：自动发现已关闭'))
+  check(autoPill !== undefined, '原本可发现的行挂「自动发现已关闭」来源角标')
+  check(String(autoPill?.props?.style?.border ?? '').includes('--dsw-alias-state-error-primary'), '「自动发现已关闭」角标用错误色（与真屏蔽名单区分）')
+
+  // 关闭态下保存：屏蔽名单必须回写磁盘原样，不能把「因开关而显示成屏蔽」的工具写进去。
+  const closedRequests = []
+  globalThis.fetch = async (url, options) => {
+    closedRequests.push({ url, body: options?.body === undefined ? undefined : JSON.parse(options.body) })
+    return { json: async () => closedData() }
+  }
+  const { workspacePanel: wp3, stub: stub3 } = loadPanels()
+  const closed2 = await renderPanel(wp3, stub3, { sessionId: 's-probe' })
+  const closedSave = stub3.walk(closed2.tree).find((node) => typeof node.children?.[0] === 'string'
+    && (node.children[0] === '保存' || node.children[0] === '保存中…'))
+  check(closedSave !== undefined, '关闭态下仍有保存按钮')
+  closedSave.props.onClick()
+  for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+  const closedPosted = closedRequests.filter((item) => item.body !== undefined).pop()
+  check(Array.isArray(closedPosted?.body?.value?.blocked), '关闭态保存照常带 blocked 名单')
+  check(closedPosted.body.value.blocked.includes('web_search'), '磁盘上真写过的屏蔽照常保留')
+  check(!closedPosted.body.value.blocked.includes('later_tool'), '因开关显示成屏蔽的工具不会被写进屏蔽名单（不吃合成档位）')
+  // 用户没动开关（关闭是数据面来的）时不写这个字段：Host 侧沿用磁盘原值，
+  // 不会把「跟随全局关闭」的工作区钉成显式关闭。
+  check(closedPosted.body.value.autoDiscover === undefined, '没动开关时不写 autoDiscover（不把跟随全局钉成显式值）')
 }
 
 console.log(`client probe: ${passed} 项全部通过`)

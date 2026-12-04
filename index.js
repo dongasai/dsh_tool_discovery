@@ -11,6 +11,10 @@
  * - `discoverable`：不进声明，只有一行索引；`tool_discovery` 命中后可激活。
  * - `blocked`：不进声明、不进索引、`tool_discovery` 不返回，执行被 guard 拒绝。
  *
+ * `tool_discovery` 自己例外一档：它**可以是默认可用或屏蔽，但不能是可发现**——
+ * 它一旦不进声明，模型就没有任何入口去激活别的工具，可发现档对它等于调不到的死档。
+ * 见 {@link NEVER_DISCOVERABLE}。
+ *
  * ## 策略三层（高 → 低）
  *
  * 1. 屏蔽：全局 `blockedTools` ∪ 工作区 `blocked`（工作区只能加不能解）。
@@ -66,27 +70,27 @@ export const inject = [
 /** 本插件自己注册的发现工具名。 */
 const TOOL_DISCOVERY = 'tool_discovery'
 
-/** 永远不进过滤的保留工具名（`run_code` 是 PTC 传输层，删掉整条链路就废了）。 */
+/** 恒不进可发现索引的保留工具名（`run_code` 是 PTC 传输层，进索引也没法激活）。 */
 const RESERVED = new Set([TOOL_DISCOVERY, 'run_code'])
 
 /**
- * 档位被钉死的工具：无论全局/工作区/磁盘文件怎么写，`bucketOf` 一律返回 `default`。
+ * **永远不会落到「可发现」档**的工具：只允许 `default` 或 `blocked`。
  *
- * 目前只有 `tool_discovery` 自己——它是本插件的入口，模型一旦看不到它就再也拿不到
- * 任何可发现工具，所以它的可见度不允许被策略改掉。
+ * 目前只有 `tool_discovery` 自己——它是本插件的入口，一旦不进声明，模型就没有任何
+ * 入口去激活别的工具，「可发现」对它等于调不到的死档。所以它的可发现档被改写为
+ * 默认可用，但**屏蔽是允许的**：用户明确不想让模型发现新工具时，应当能关掉它。
  *
  * 两道防线（都靠这个常量，不是靠调用方自觉）：
  *
- * 1. **写侧**：`pinReservedTools` 在归一化策略时把它从屏蔽名单摘掉、塞进默认名单——
- *    面板显示的就是生效结果，磁盘里也不会留下一条「屏蔽了入口」的脏记录。
- * 2. **读侧**：三处 `bucketOf` 第一句就判 PINNED，连屏蔽都压不住——
- *    即便某条策略路径绕过了归一化，档位结论也不会变。
+ * 1. **读侧**：三处 `bucketOf` 的兜底分支判它，命中就返回 `default`——即便某条策略
+ *    路径绕过了归一化，它也不会掉进可发现档。
+ * 2. **写侧**：`normalizeEntryTools` 在归一化策略时保证磁盘不自相矛盾（屏蔽名单里
+ *    有它就把它从默认名单摘掉，屏蔽优先）。
  *
- * 与 {@link RESERVED} 的区别：RESERVED 是「不进索引、恒进准入」（把工具从可发现档挪走）；
- * PINNED 是「档位表达式本身被改写」，连屏蔽都拦不住。`run_code` 只占前者的语义
- * （它本来就不在主工具的档位体系里）。
+ * 与 {@link RESERVED} 的区别：RESERVED 是「不进索引」（可发现档对它没意义）；
+ * NEVER_DISCOVERABLE 是「兜底档位被改写」，仍然可以被屏蔽。
  */
-const PINNED = new Set([TOOL_DISCOVERY])
+const NEVER_DISCOVERABLE = new Set([TOOL_DISCOVERY])
 
 /** 索引段落在提示词里的名字。 */
 const INDEX_SECTION = 'tool-discovery:index'
@@ -117,6 +121,9 @@ const DEFAULT_CONFIG = {
     'todo_write', 'ask_user_question', 'skill', 'present', 'read_image', TOOL_DISCOVERY,
   ],
   blockedTools: [],
+  // 自动发现总开关的**全局底**：工作区 `.dsh/tool-policy.json` 的 `autoDiscover`
+  // 覆盖它。关掉后整套按需发现停用（详见 {@link makePolicyView} 里的语义注释）。
+  autoDiscover: true,
   indexBudgetChars: 4000,
   summaryChars: 80,
   workspacePolicyFile: '.dsh/tool-policy.json',
@@ -295,53 +302,18 @@ export function apply(ctx, config = {}) {
   /**
    * 把三层策略合成一个按工具名判档的视图。
    * @param agent - 目标 agent，可为空（全局视图）。
-   * @returns `{ bucketOf, budgetChars, summaryChars, workspacePath, ...各层原始值 }`。
+   * @returns 策略视图（见 {@link makePolicyView}）。
    */
   function policyFor(agent) {
     const global = readGlobal()
     const workspacePath = workspacePathOf(agent)
     const workspace = readWorkspace(workspacePath)
-    const activated = activationOf(agent)
-    const blocked = new Set([...global.blockedTools, ...workspace.blocked])
-    const defaults = new Set([...global.defaultTools, ...workspace.default])
-    // 工作区自己写过哪些名字：originOf 靠它区分「继承」与「本工作区单独设置」。
-    const workspaceBlocked = new Set(workspace.blocked)
-    const workspaceDefault = new Set(workspace.default)
-    return {
+    return makePolicyView({
       global,
       workspace,
       workspacePath,
-      activated,
-      bucketOf(toolName) {
-        // 钉死的工具（tool_discovery）永远默认档：磁盘里写了 blocked、面板点了屏蔽都压不住。
-        if (PINNED.has(toolName)) return 'default'
-        if (blocked.has(toolName)) return 'blocked'
-        if (activated.has(toolName)) return 'default'
-        if (defaults.has(toolName)) return 'default'
-        return 'discoverable'
-      },
-      /**
-       * 这一档是**谁**定的：给工作区面板挂角标用（继承全局 / 本工作区单独设置）。
-       *
-       * 判定顺序必须与 {@link bucketOf} 逐条对齐——档位怎么算出来，来源就怎么报；
-       * 两者错位会让面板显示「本工作区设置成屏蔽」而实际生效的是全局屏蔽。
-       *
-       * @param toolName - 工具名。
-       * @returns `'pinned' | 'workspace' | 'session' | 'global' | 'none'`。
-       *   `none` = 没有任何一层显式写过它（落在「其余一律可发现」的兜底），
-       *   面板相应地显示成「继承全局」。
-       */
-      originOf(toolName) {
-        if (PINNED.has(toolName)) return 'pinned'
-        if (blocked.has(toolName)) return workspaceBlocked.has(toolName) ? 'workspace' : 'global'
-        if (activated.has(toolName)) return 'session'
-        if (workspaceDefault.has(toolName)) return 'workspace'
-        if (global.defaultTools.has(toolName)) return 'global'
-        return 'none'
-      },
-      budgetChars: workspace.indexBudgetChars ?? global.indexBudgetChars,
-      summaryChars: workspace.summaryChars ?? global.summaryChars,
-    }
+      activated: activationOf(agent),
+    })
   }
 
   // ---------------------------------------------------------------- 提示词注入
@@ -374,6 +346,8 @@ export function apply(ctx, config = {}) {
   function buildIndex(agent) {
     if (agent === undefined || agent === null) return ''
     const policy = policyFor(agent)
+    // 总开关关掉：整套按需发现停用，提示词里一个字都不加（不是「列得更少」，是彻底不处理）。
+    if (policy.autoDiscover === false) return ''
     let schemas
     try {
       schemas = ctx.tools.schemas(agent)
@@ -387,6 +361,9 @@ export function apply(ctx, config = {}) {
       rows.push({ name: schema.name, summary: summarize(schema.description, policy.summaryChars) })
     }
     if (rows.length === 0) return ''
+    // 入口被屏蔽时索引没有意义：这些工具只能靠 tool_discovery 激活，而它已经调不到了，
+    // 再列一遍只会让模型看到一堆「有名字但拿不到」的条目。
+    if (policy.bucketOf(TOOL_DISCOVERY) === 'blocked') return ''
     rows.sort((a, b) => a.name.localeCompare(b.name))
 
     const header = [
@@ -450,7 +427,13 @@ export function apply(ctx, config = {}) {
       for (const schema of schemas) {
         if (policy.bucketOf(schema.name) === 'default') names.add(schema.name)
       }
-      for (const name of RESERVED) names.add(name)
+      for (const name of RESERVED) {
+        // 保留名默认恒进准入；但 tool_discovery 现在允许被屏蔽——用户明确要关掉
+        // 按需发现入口时，它必须真的从声明里消失，否则「屏蔽」就是假的。
+        // `run_code` 不同：它是 PTC 传输层，屏蔽它等于把整条链路的执行路径删掉。
+        if (NEVER_DISCOVERABLE.has(name) && policy.bucketOf(name) === 'blocked') continue
+        names.add(name)
+      }
     } catch {
       return admitted.get(agent)
     }
@@ -764,15 +747,24 @@ export function apply(ctx, config = {}) {
         workspacePath: workspacePath ?? null,
         workspaces: listWorkspaces(),
         sessions: liveSessions,
+        // 总开关的生效值与来源：「本工作区写的」还是「全局底」——面板的小标题据此说明。
+        autoDiscover: {
+          enabled: policy.autoDiscover,
+          origin: policy.autoOrigin,
+          global: policy.global.autoDiscover,
+          workspace: policy.workspace.autoDiscover ?? null,
+        },
         global: {
           defaultTools: [...policy.global.defaultTools],
           blockedTools: [...policy.global.blockedTools],
+          autoDiscover: policy.global.autoDiscover,
           indexBudgetChars: policy.global.indexBudgetChars,
           summaryChars: policy.global.summaryChars,
         },
         workspace: {
           default: [...policy.workspace.default],
           blocked: [...policy.workspace.blocked],
+          autoDiscover: policy.workspace.autoDiscover ?? null,
           indexBudgetChars: policy.workspace.indexBudgetChars ?? null,
         },
         counts: {
@@ -806,15 +798,23 @@ export function apply(ctx, config = {}) {
       if (scope !== 'global' && scope !== 'workspace') {
         return sendJson(res, 400, { ok: false, error: 'bad-scope', message: "scope 只能是 'global' 或 'workspace'" })
       }
-      const value = scope === 'global'
-        ? normalizeGlobal(body.value, base)
-        : normalizeWorkspace(body.value)
       const file = scope === 'global'
         ? globalFilePath
         : policyFileFor(body.workspacePath)
       if (file === undefined) {
         return sendJson(res, 400, { ok: false, error: 'missing-workspace', message: '工作区策略需要 workspacePath' })
       }
+      // 请求里没带 `autoDiscover` = 「不动这个开关」：沿用磁盘上原来的值。
+      // 不这么做的话，面板改一档名单就会把开关静默重置成「继承全局」。
+      const requested = isRecord(body.value) ? body.value : {}
+      const previous = readJsonFile(file)
+      const autoDiscover = typeof requested.autoDiscover === 'boolean'
+        ? requested.autoDiscover
+        : optionalBoolean(isRecord(previous) ? previous.autoDiscover : undefined)
+      const merged = { ...requested, autoDiscover }
+      const value = scope === 'global'
+        ? normalizeGlobal(merged, base)
+        : normalizeWorkspace(merged)
       writeJsonAtomic(file, serializePolicy(scope, value))
       globalCache = { stamp: '', value: undefined }
       workspaceCache.delete(file)
@@ -830,27 +830,7 @@ export function apply(ctx, config = {}) {
    */
   function policyForGlobal() {
     const global = readGlobal()
-    const blocked = new Set(global.blockedTools)
-    const defaults = new Set(global.defaultTools)
-    return {
-      global,
-      workspace: EMPTY_WORKSPACE,
-      bucketOf(toolName) {
-        // 钉死的工具（tool_discovery）永远默认档：磁盘里写了 blocked、面板点了屏蔽都压不住。
-        if (PINNED.has(toolName)) return 'default'
-        if (blocked.has(toolName)) return 'blocked'
-        if (defaults.has(toolName)) return 'default'
-        return 'discoverable'
-      },
-      originOf(toolName) {
-        if (PINNED.has(toolName)) return 'pinned'
-        if (blocked.has(toolName)) return 'global'
-        if (defaults.has(toolName)) return 'global'
-        return 'none'
-      },
-      budgetChars: global.indexBudgetChars,
-      summaryChars: global.summaryChars,
-    }
+    return makePolicyView({ global, workspace: EMPTY_WORKSPACE, workspacePath: undefined, activated: EMPTY_SET })
   }
 
   /**
@@ -863,30 +843,7 @@ export function apply(ctx, config = {}) {
     if (agent !== undefined) return policyFor(agent)
     const global = readGlobal()
     const workspace = readWorkspace(workspacePath)
-    const blocked = new Set([...global.blockedTools, ...workspace.blocked])
-    const defaults = new Set([...global.defaultTools, ...workspace.default])
-    const workspaceBlocked = new Set(workspace.blocked)
-    const workspaceDefault = new Set(workspace.default)
-    return {
-      global,
-      workspace,
-      bucketOf(toolName) {
-        // 钉死的工具（tool_discovery）永远默认档：磁盘里写了 blocked、面板点了屏蔽都压不住。
-        if (PINNED.has(toolName)) return 'default'
-        if (blocked.has(toolName)) return 'blocked'
-        if (defaults.has(toolName)) return 'default'
-        return 'discoverable'
-      },
-      originOf(toolName) {
-        if (PINNED.has(toolName)) return 'pinned'
-        if (blocked.has(toolName)) return workspaceBlocked.has(toolName) ? 'workspace' : 'global'
-        if (workspaceDefault.has(toolName)) return 'workspace'
-        if (global.defaultTools.has(toolName)) return 'global'
-        return 'none'
-      },
-      budgetChars: workspace.indexBudgetChars ?? global.indexBudgetChars,
-      summaryChars: workspace.summaryChars ?? global.summaryChars,
-    }
+    return makePolicyView({ global, workspace, workspacePath, activated: EMPTY_SET })
   }
 
   /**
@@ -928,6 +885,90 @@ export function apply(ctx, config = {}) {
     res.statusCode = rejection
     res.end()
     return true
+  }
+}
+
+/**
+ * 把三层策略合成一个按工具名判档的视图（三处策略视图共用，保证判定顺序永远只有一套）。
+ *
+ * ## 「关闭自动发现」总开关
+ *
+ * 开关关掉时（`workspace.autoDiscover ?? global.autoDiscover === false`），本插件**完全退出**：
+ *
+ * - 不再生成 `<available-tools-index>` 段落（`buildIndex` 直接返回空串，提示词里一个字都不加）；
+ * - 除默认可用档之外的工具一律按**屏蔽**处理——它们本来只能靠索引 + `tool_discovery`
+ *   才拿得到，现在两条路都没了，继续显示成「可发现」只会误导；
+ * - `tool_discovery` 自己也随之消失（它不在默认名单里，兜底不再抬成默认可用），
+ *   执行闸同步拒绝——「入口工具消失」是真的消失，不是界面隐藏。
+ *
+ * 默认可用档的工具不受影响：那本来就是「不用发现也直接给」的那一档。
+ *
+ * @param {object} parts - `{ global, workspace, workspacePath, activated }`。
+ * @returns 策略视图：`bucketOf` / `originOf` / `autoDiscover` / `autoOrigin` / 预算与各层原值。
+ */
+function makePolicyView(parts) {
+  const { global, workspace, workspacePath, activated } = parts
+  const blocked = new Set([...global.blockedTools, ...workspace.blocked])
+  const defaults = new Set([...global.defaultTools, ...workspace.default])
+  // 工作区自己写过哪些名字：originOf 靠它区分「继承」与「本工作区单独设置」。
+  const workspaceBlocked = new Set(workspace.blocked)
+  const workspaceDefault = new Set(workspace.default)
+  // 总开关：工作区显式写过就以它为准（可覆盖全局），否则跟随全局。
+  const autoDiscover = workspace.autoDiscover ?? global.autoDiscover
+  const autoOrigin = workspace.autoDiscover === undefined ? 'global' : 'workspace'
+  return {
+    global,
+    workspace,
+    workspacePath,
+    activated,
+    autoDiscover,
+    autoOrigin,
+    bucketOf(toolName) {
+      // 屏蔽优先：用户可以明确关掉 tool_discovery（不再需要按需发现时）。
+      if (blocked.has(toolName)) return 'blocked'
+      if (autoDiscover === false) {
+        // 总开关关掉：整套按需发现停用。入口工具与其余「只能靠发现机制拿到」的工具
+        // 一起消失；只有默认可用档（不用发现也直接给的那一档）保持不变。
+        // 注意入口工具要**先于**默认名单判定：磁盘上可能还写着它是默认可用
+        // （关掉开关前用户就是这么用的），关掉后它必须跟着消失。
+        if (NEVER_DISCOVERABLE.has(toolName)) return 'blocked'
+        if (defaults.has(toolName)) return 'default'
+        return 'blocked'
+      }
+      if (activated.has(toolName)) return 'default'
+      if (defaults.has(toolName)) return 'default'
+      // 入口工具不允许掉进「可发现」：那它自己就调不到了。兜底改成默认可用。
+      if (NEVER_DISCOVERABLE.has(toolName)) return 'default'
+      return 'discoverable'
+    },
+    /**
+     * 这一档是**谁**定的：给工作区面板挂角标用（继承全局 / 本工作区单独设置）。
+     *
+     * 判定顺序必须与 {@link bucketOf} 逐条对齐——档位怎么算出来，来源就怎么报；
+     * 两者错位会让面板显示「本工作区设置成屏蔽」而实际生效的是全局屏蔽。
+     *
+     * @param toolName - 工具名。
+     * @returns `'workspace' | 'session' | 'global' | 'auto-discover' | 'none'`。
+     *   `auto-discover` = 因为总开关关掉才落到屏蔽（不是任何一层的屏蔽名单写的）；
+     *   `none` = 没有任何一层显式写过它（落在「其余一律可发现」的兜底）。
+     */
+    originOf(toolName) {
+      if (blocked.has(toolName)) return workspaceBlocked.has(toolName) ? 'workspace' : 'global'
+      if (autoDiscover === false) {
+        // 与 bucketOf 逐条对齐：关掉后激活不再生效，只认默认名单的两层。
+        if (!NEVER_DISCOVERABLE.has(toolName)) {
+          if (workspaceDefault.has(toolName)) return 'workspace'
+          if (global.defaultTools.has(toolName)) return 'global'
+        }
+        return 'auto-discover'
+      }
+      if (activated.has(toolName)) return 'session'
+      if (workspaceDefault.has(toolName)) return 'workspace'
+      if (global.defaultTools.has(toolName)) return 'global'
+      return 'none'
+    },
+    budgetChars: workspace.indexBudgetChars ?? global.indexBudgetChars,
+    summaryChars: workspace.summaryChars ?? global.summaryChars,
   }
 }
 
@@ -1009,6 +1050,7 @@ function sessionIdOf(agent) {
 const EMPTY_WORKSPACE = Object.freeze({
   default: Object.freeze([]),
   blocked: Object.freeze([]),
+  autoDiscover: undefined,
   indexBudgetChars: undefined,
   summaryChars: undefined,
 })
@@ -1254,20 +1296,20 @@ function installAdmissionGating(ctx) {
 }
 
 /**
- * 把 {@link PINNED} 里的工具「钉」在默认档：从屏蔽名单里摘掉，并确保它在默认名单里。
+ * 归一化时校正「入口工具」的名单写法：**屏蔽优先**，屏蔽了就从默认名单里摘掉。
  *
- * 这是**写入侧**的校正：不管磁盘文件是谁写的、面板点了什么，落到的策略对象里
- * 钉死工具永远是「默认档、不屏蔽」。读取侧的 `bucketOf` 还会再挡一层，双保险
- * 是为了让面板显示（它读的就是归一化后的策略）与真实生效结果保持一致。
+ * `tool_discovery` 允许被屏蔽，也允许留在默认档，但不允许两边都写——磁盘上留下
+ * 「既在默认名单又在屏蔽名单」的记录，面板显示与生效结果会打架。这里按生效语义
+ * 收敛：屏蔽名单里有它，就从默认名单摘掉；没写就**不补**（既不替用户做决定，
+ * 也让「来源」如实报 none），它不会落到可发现档由读取侧的兜底负责。
  *
  * @param defaultTools - 默认档集合（就地修改）。
- * @param blockedTools - 屏蔽集合（就地修改）。
- * @returns 无（两个入参都被就地改到位）。
+ * @param blockedTools - 屏蔽集合（只读判定）。
+ * @returns 无。
  */
-function pinReservedTools(defaultTools, blockedTools) {
-  for (const name of PINNED) {
-    blockedTools.delete(name)
-    defaultTools.add(name)
+function normalizeEntryTools(defaultTools, blockedTools) {
+  for (const name of NEVER_DISCOVERABLE) {
+    if (blockedTools.has(name)) defaultTools.delete(name)
   }
 }
 
@@ -1280,6 +1322,7 @@ function normalizeConfig(config) {
   return {
     defaultTools: stringList(config?.defaultTools, DEFAULT_CONFIG.defaultTools),
     blockedTools: stringList(config?.blockedTools, DEFAULT_CONFIG.blockedTools),
+    autoDiscover: booleanOr(config?.autoDiscover, DEFAULT_CONFIG.autoDiscover),
     indexBudgetChars: positiveInt(config?.indexBudgetChars, DEFAULT_CONFIG.indexBudgetChars),
     summaryChars: positiveInt(config?.summaryChars, DEFAULT_CONFIG.summaryChars),
     workspacePolicyFile: typeof config?.workspacePolicyFile === 'string' && config.workspacePolicyFile !== ''
@@ -1298,10 +1341,11 @@ function normalizeGlobal(disk, base) {
   const source = isRecord(disk) ? disk : {}
   const blockedTools = new Set(stringList(source.blockedTools, [...base.blockedTools]))
   const defaultTools = new Set(stringList(source.defaultTools, [...base.defaultTools]))
-  pinReservedTools(defaultTools, blockedTools)
+  normalizeEntryTools(defaultTools, blockedTools)
   return {
     defaultTools,
     blockedTools,
+    autoDiscover: booleanOr(source.autoDiscover, base.autoDiscover),
     indexBudgetChars: positiveInt(source.indexBudgetChars, base.indexBudgetChars),
     summaryChars: positiveInt(source.summaryChars, base.summaryChars),
   }
@@ -1316,12 +1360,15 @@ function normalizeWorkspace(disk) {
   const source = isRecord(disk) ? disk : {}
   const blocked = stringList(source.blocked, [])
   const defaults = stringList(source.default, [])
-  // 工作区层用 Set 做一次同样的钉子校正，再转回数组（保持「只存增量」的形状）。
+  // 工作区层用 Set 做一次同样的入口工具校正，再转回数组（保持「只存增量」的形状）。
+  const blockedSet = new Set(blocked)
   const defaultSet = new Set(defaults)
-  pinReservedTools(defaultSet, new Set(blocked))
+  normalizeEntryTools(defaultSet, blockedSet)
   return {
     default: [...defaultSet],
-    blocked: blocked.filter((name) => !PINNED.has(name)),
+    blocked: [...blockedSet],
+    // 只有显式写过才存（undefined = 跟随全局），这样「工作区没动过」与「工作区显式开」可区分。
+    autoDiscover: optionalBoolean(source.autoDiscover),
     indexBudgetChars: optionalPositiveInt(source.indexBudgetChars),
     summaryChars: optionalPositiveInt(source.summaryChars),
   }
@@ -1338,6 +1385,7 @@ function serializePolicy(scope, value) {
     return {
       defaultTools: [...value.defaultTools],
       blockedTools: [...value.blockedTools],
+      autoDiscover: value.autoDiscover,
       indexBudgetChars: value.indexBudgetChars,
       summaryChars: value.summaryChars,
     }
@@ -1345,6 +1393,7 @@ function serializePolicy(scope, value) {
   return {
     default: value.default,
     blocked: value.blocked,
+    ...(value.autoDiscover === undefined ? {} : { autoDiscover: value.autoDiscover }),
     ...(value.indexBudgetChars === undefined ? {} : { indexBudgetChars: value.indexBudgetChars }),
     ...(value.summaryChars === undefined ? {} : { summaryChars: value.summaryChars }),
   }
@@ -1535,6 +1584,26 @@ function positiveInt(value, fallback) {
  */
 function optionalPositiveInt(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined
+}
+
+/**
+ * 可选布尔值：只有真正的 `true` / `false` 才采纳，其余一律 `undefined`
+ * （表示「这一层没写过」，交给上层跟随或兜底）。
+ * @param value - 原始值。
+ * @returns 布尔值或 `undefined`。
+ */
+function optionalBoolean(value) {
+  return typeof value === 'boolean' ? value : undefined
+}
+
+/**
+ * 布尔归一化：不是布尔就回退。
+ * @param value - 原始值。
+ * @param fallback - 非法时的回退。
+ * @returns 布尔值。
+ */
+function booleanOr(value, fallback) {
+  return typeof value === 'boolean' ? value : fallback
 }
 
 /**

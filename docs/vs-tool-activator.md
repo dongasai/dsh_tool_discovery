@@ -54,6 +54,10 @@
    最多是把工具从 `basicTools` 挪到按需区，模型随时可以激活回来。
 2. activator 有 **`run_code` 恒常驻** 的硬编码（PTC 传输层）；discovery（本仓）的 `RESERVED = { tool_discovery, run_code }`
    只是「不被过滤」——语义相近，但 discovery（本仓）多保留一个自己的 `tool_discovery`。
+   两者的差别在「屏蔽」上：`tool_discovery` 被明确标成 `NEVER_DISCOVERABLE`（档位只能是
+   `default` 或 `blocked`），用户把「按需发现」这套机制整个关掉时，它会连同索引一起
+   从声明里消失；`run_code` 虽然也进 `RESERVED`，但准入名单**无条件**保留它（屏蔽它等于把
+   PTC 链路自己剪断，不属于可配置项）。
 
 ---
 
