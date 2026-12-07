@@ -108,13 +108,17 @@ function fixtureData() {
     sessions: [],
     global: { defaultTools: ['read'], blockedTools: [], indexBudgetChars: 4000, summaryChars: 80 },
     workspace: { default: ['mcp__mail__send'], blocked: ['web_search'], indexBudgetChars: null, summaryChars: null },
-    counts: { total: 4, default: 2, discoverable: 0, blocked: 2 },
+    counts: { total: 5, default: 3, discoverable: 0, blocked: 2 },
     admission: { installed: true },
     tools: [
       { name: 'read', bucket: 'default', origin: 'global', summary: '读文件', source: { id: 'core', kind: 'local', label: '内核' } },
       { name: 'mcp__mail__send', bucket: 'default', origin: 'workspace', summary: '发信', source: { id: 'mcp:mail', kind: 'mcp', server: 'mail', label: 'MCP · mail' } },
-      { name: 'tool_discovery', bucket: 'default', origin: 'global', summary: '按需发现并激活工具', source: { id: 'core', kind: 'local', label: '内核' } },
+      // 本插件自己的工具，归自己的供应商「工具发现」——2026-12-07 用户报告：
+      // 它此前被塞进「内核」，那与宿主内核毫无关系。
+      { name: 'tool_discovery', bucket: 'default', origin: 'global', summary: '按需发现并激活工具', source: { id: 'tool-discovery', kind: 'local', label: '工具发现' } },
       { name: 'web_search', bucket: 'blocked', origin: 'workspace', summary: '检索公开网页', source: { id: 'web', kind: 'local', label: '官方 web' } },
+      // 内核组补一个工具：下面「混档后提示消失」的断言需要组内至少两项才说得通。
+      { name: 'bash', bucket: 'default', origin: 'global', summary: '执行命令', source: { id: 'core', kind: 'local', label: '内核' } },
     ],
   }
 }
@@ -198,7 +202,7 @@ async function renderPanel(panel, stub, props) {
 
   // 行：行样式的特征是 gap '12px'
   const rows = nodes.filter((node) => typeof node.props?.style === 'object' && node.props.style.padding === '9px 8px')
-  check(rows.length === 4, '四个工具渲染成四行')
+  check(rows.length === 5, '五个工具渲染成五行')
 
   // ---------------------------------------------------------------- 2. 悬停高亮
   for (const row of rows) {
@@ -350,7 +354,7 @@ async function renderPanel(panel, stub, props) {
   // ---------------------------------------------------------------- 5. 来源角标
   const badges = nodes.filter((node) => typeof node.props?.['aria-label'] === 'string' && node.props['aria-label'].startsWith('档位来源'))
   const badgeLabels = badges.map((badge) => badge.children?.[0]).sort()
-  check(badges.length === 4, '每行一枚来源角标')
+  check(badges.length === 5, '每行一枚来源角标')
   check(badgeLabels.includes('继承全局'), '角标含「继承全局」')
   check(badgeLabels.includes('本工作区'), '角标含「本工作区」')
   check(!badgeLabels.includes('固定'), '不再有「固定」角标（入口工具现在允许屏蔽，来源如实报继承/本工作区）')
@@ -390,7 +394,11 @@ async function renderPanel(panel, stub, props) {
     .map((pill) => [headLabel(headsOf(t).find((head) => head.children.includes(pill))), pill]))
 
   const initialPills = pillMap(tree)
-  check(statePills(tree).length === 3, '三组各挂一枚状态提示（每组一枚）')
+  check(statePills(tree).length === 4, '四组各挂一枚状态提示（每组一枚）')
+  // 2026-12-07 用户报告：tool_discovery 是本插件自己的工具，却被归进「内核」。
+  // 面板必须按 Host 给的 source.label 分组——它现在落在「工具发现」组。
+  check(initialPills.get('工具发现')?.children?.[0] === '全部默认可用', 'tool_discovery 归「工具发现」组（不再混进内核）')
+  check(initialPills.has('内核') === true, '内核组仍然存在（还有其他宿主内核工具）')
   check(initialPills.get('内核')?.children?.[0] === '全部默认可用', '内核组两项都默认可用 → 提示「全部默认可用」')
   check(initialPills.get('官方 web')?.children?.[0] === '全部屏蔽', 'web 组唯一工具是屏蔽 → 提示「全部屏蔽」')
   check(initialPills.get('MCP · mail')?.children?.[0] === '全部默认可用', 'MCP 组单项默认可用 → 也挂提示')
@@ -460,7 +468,7 @@ async function renderPanel(panel, stub, props) {
   const originPillMap = (t) => new Map(groupOriginPills(t)
     .map((pill) => [headLabel(headsOf(t).find((head) => head.children.includes(pill))), pill]))
   const originMap = originPillMap(tree)
-  check(groupOriginPills(tree).length === 2, '两组挂了分组级「本工作区」提示（内核组没有）')
+  check(groupOriginPills(tree).length === 2, '两组挂了分组级「本工作区」提示（内核组与工具发现组没有）')
   check(originMap.has('内核') === false, '内核组全是继承/固定 → 分组头不挂本工作区提示')
   check(originMap.get('官方 web')?.children?.[0] === '本工作区 1', 'web 组有 1 个本工作区工具 → 提示带数量')
   check(originMap.get('MCP · mail')?.children?.[0] === '本工作区 1', 'MCP 组同样挂数量提示')
@@ -483,7 +491,7 @@ async function renderPanel(panel, stub, props) {
   expandBtn.props.onClick()
   const expandedTree = stub.render(innerPanel, innerProps).tree
   check(headsOf(expandedTree).every((head) => head.props['aria-expanded'] === true), '点「全部展开」后所有分组头展开')
-  check(rowsOf(expandedTree).length === 4, '展开后四行工具回来')
+  check(rowsOf(expandedTree).length === 5, '展开后五行工具回来')
   check(toggleAll(expandedTree)?.children?.[0] === '全部收起', '全展开后按钮回到「全部收起」')
   // 单个分组折叠只影响那一行组内，不应让顶部按钮误判为「全部展开」。
   headsOf(expandedTree)[0].props.onClick()
@@ -508,11 +516,11 @@ async function renderPanel(panel, stub, props) {
   const badges = nodes.filter((node) => typeof node.props?.['aria-label'] === 'string' && node.props['aria-label'].startsWith('档位来源'))
   check(badges.length === 0, '全局面板不渲染来源角标')
   const rows = nodes.filter((node) => typeof node.props?.style === 'object' && node.props.style.padding === '9px 8px')
-  check(rows.length === 4, '全局面板照样渲染四行')
+  check(rows.length === 5, '全局面板照样渲染五行')
   check(rows.every((row) => typeof row.props.onMouseEnter === 'function'), '全局面板同样有悬停高亮')
   const statePills = nodes.filter((node) => typeof node.props?.['aria-label'] === 'string'
     && node.props['aria-label'].startsWith('分组状态：'))
-  check(statePills.length === 3, '全局面板同样渲染分组状态提示')
+  check(statePills.length === 4, '全局面板同样渲染分组状态提示')
   const groupOriginPills = nodes.filter((node) => typeof node.props?.['aria-label'] === 'string'
     && node.props['aria-label'].startsWith('分组来源：本工作区'))
   check(groupOriginPills.length === 0, '全局面板不渲染分组级「本工作区」提示')

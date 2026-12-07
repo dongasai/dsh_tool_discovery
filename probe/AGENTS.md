@@ -15,6 +15,7 @@
 | 2026-12-05T01:15:00+08:00 | 新增用例段 18（关闭自动发现） | `probe.mjs` 147 → 176 项：声明里 `tool_discovery` 与非默认可用工具都消失、默认可用档不受影响、索引段落整段为空（`''`，不是「列得少」）、guard 三处一致拒绝、数据面 `autoDiscover.enabled/origin` 与行 `origin=auto-discover`、工作区未写时跟随全局、工作区显式开启覆盖全局关闭、插件配置 `autoDiscover:false` 同样生效、写入路由带/不带 `autoDiscover` 两种落盘（不带时沿用磁盘原值）、全局落盘不把屏蔽后的入口写回默认。`client.mjs` 83 → 113 项（用例段 9）：开关文案与说明、点击后角标/提示条、草稿态关闭时档位仍可编辑（磁盘未保存）、数据面关闭时档位与整组开关锁住且 tooltip 解释原因、锁住时点档位不改草稿、保存体带 `autoDiscover:false`、数据面已关闭时的来源文案与「自动发现已关闭」角标（错误色）、关闭态保存不吃合成档位（不把开关造成的屏蔽写进 blocked 名单）。八条变异验证：删索引清空 / 关闭时桶不清 / 写入不沿用磁盘开关 / 面板保存不带开关 / guard 不拦 / 档位不锁 / 保存吃合成档位 / 工作区不覆盖全局 |
 | 2026-12-05T03:20:00+08:00 | 发版 v0.3.0（行数口径校正） | 两份探针断言数随 12-04 / 12-05 两次改动落到 176 / 113；「相关文件清单」的**估算**行数（约 680 行）换成实测 `647` 行，与根 `AGENTS.md` 同一份数字对齐 |
 | 2026-12-07T21:50:00+08:00 | 用例段 18 改写为「卸载等效」语义 | `probe.mjs` 176 → **182** 项：原断言「关闭后原本可发现的工具也不进声明」整段反过来——现在它们**直通进声明**；新增「连屏蔽名单写过的 `danger_tool` 也直通」（fixture 的 `blocked` 从 `[]` 改成 `['danger_tool']`，否则那条断言是空跑）、「guard 只拦入口工具」「直通行 `origin=none`」「默认档 `origin=none`」「`counts.discoverable=0`」，以及**关闭态 `buildIndex` 根本不调 `ctx.tools.schemas()`**——这条是补 M3 漏网的：原先只断言「索引为空」，但关闭态桶里已无 `discoverable`，索引顺带就空了，去掉提前返回照样通过（假绿），改用 `schemas` 调用计数才钉得住。`client.mjs` 113 → **126** 项：关闭态从「档位按钮 `disabled`」改为「三档开关、状态药丸、整组按钮**整排不渲染**」，新增「每行/分组头挂 `未参与`」「计数行不报三档」「直通行不挂来源角标」三类断言；原来的「锁住时点档位不改草稿」随按钮消失而删除（探针会 TypeError，已换成「不渲染即不可点」）。九条变异验证全部被抓住 |
+| 2026-12-07T23:05:00+08:00 | 用例段 10 补「tool_discovery 归本插件供应商」 | `probe.mjs` 182 → **185** 项：新增「id 是 `tool-discovery`」「label 是「工具发现」」「id 不等于 `core`」三条（用户报告它被归进「内核」，根因是约定表缺这一行、只能落 `CORE_TOOLS` 兜底）。`client.mjs` 126 → **132** 项：fixture 把 `tool_discovery` 从 `core` 挪到自己的供应商，内核组补一个 `bash` 以保住「混档后提示消失」断言的组内两项前提，随之把行数断言 4→5（四处）、组数断言 3→4（两处），并新增「归工具发现组」「内核组仍存在」两条。四条变异验证全部被抓住 |
 
 ---
 
@@ -34,8 +35,8 @@
 ## 入口与启动
 
 ```bash
-node probe/probe.mjs      # Host 半边主探针，182 项断言，末尾打印 "probe: 182 项全部通过"
-node probe/client.mjs     # 浏览器半边探针，126 项断言，末尾打印 "client probe: 122 项全部通过"
+node probe/probe.mjs      # Host 半边主探针，185 项断言，末尾打印 "probe: 185 项全部通过"
+node probe/client.mjs     # 浏览器半边探针，132 项断言，末尾打印 "client probe: 132 项全部通过"
 node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他」残留
 ```
 
@@ -74,7 +75,7 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 | 7 | 索引预算截断 | 预算不够给「还有 N 个未列出」、极小时退成「列不下」计数提示（不静默丢弃） |
 | 8 | 面板路由 | 两条路由注册、数据路由可用并带工作区列表、写入落盘内容正确、非法 scope 400 |
 | 9 | 无 agent 全局视图 | `workspacePath === null` |
-| 10 | 来源自动感知 | `tool-*`→内核、约定表优先、MCP 按服务器、未捕获→其他、内核集合兜底、**先注册后挂钩**的 gitea/qb_/teams/web-search-free 防回归 |
+| 10 | 来源自动感知 | `tool-*`→内核、约定表优先、MCP 按服务器、未捕获→其他、`tool_discovery` 归本插件供应商「工具发现」（不混内核）、内核集合兜底、**先注册后挂钩**的 gitea/qb_/teams/web-search-free 防回归 |
 | 11 | 步级准入闸（0.2.2） | 放行默认档、挡可发现、只放默认+保留名（`length === 3`）、注册表不收窄、激活后下一步进声明、跨会话隔离 |
 | 12 | 准入闸 × 屏蔽 / 子代理 / 降级 | 屏蔽的默认档不进声明、`agent/created` 首步前即收窄、`dispose` 后失败开放、面板报 `installed:true`、全新会话首次 `resolve` 即收窄、老宿主退回瀑布且报 `installed:false` |
 | 13 | 激活持久化（session projection） | 有成对断言：`sessionProjections` 在场时 `inject` 回调执行并注册 unit、激活输出带全量 `activated`、`presentationMeta` 打标签且查询类调用投影空名单、fold 从 `tool/result.meta` 还原、无关事件返回同引用、**新进程（内存空）靠日志 fold 仍让工具进声明**、无服务时 `inject` 挂起且退回纯内存 |
@@ -149,8 +150,8 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 
 ## 相关文件清单
 
-- `probe/probe.mjs` — Host 半边主探针（1149 行，182 项断言，18 个用例段）
-- `probe/client.mjs` — 浏览器半边探针（最小 React 桩，680 行 / 126 项断言）
+- `probe/probe.mjs` — Host 半边主探针（1164 行，185 项断言，18 个用例段）
+- `probe/client.mjs` — 浏览器半边探针（最小 React 桩，688 行 / 132 项断言）
 - `probe/universe.mjs` — 工具全集分组模拟（86 行）
 - `probe/universe-tools.json` — 工具名快照（109 项）
 - `probe/.tmp/` — 运行期临时产物（忽略，不提交）

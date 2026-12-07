@@ -376,6 +376,21 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   const s4 = d4.body.tools.find((t) => t.name === 'orphan_tool')?.source
   check(s4?.id === 'other' && s4?.label === '其他', '未捕获的非内核工具兜底归其他')
 
+  // 用户报告：`tool_discovery` 是本插件自己的工具，却被归进「内核」。
+  // 根因是约定表里没有它的名字，只能落到最后一层 `CORE_TOOLS` 兜底，而那一层
+  // 语义是「宿主内核工具」——本插件的入口工具混进去完全是分类错误。
+  // 现在约定表单列一行供应商 `tool-discovery`（优先于兜底），三条路径统一收敛。
+  //
+  // 这条断言同时钉住两件事：把约定表那行删掉 → 它掉进「其他」（断言炸）；
+  // 把它塞回 `CORE_TOOLS` 而删掉约定表那行 → 它回到「内核」（同样炸）。
+  const ctxTd = makeCtx({ tools: [{ name: 'tool_discovery', description: '按需发现工具。' }] })
+  apply(ctxTd, {})
+  const dTd = await callRoute(ctxTd.__.routes.get('/tool-discovery/data'), 'GET', '/tool-discovery/data')
+  const sTd = dTd.body.tools.find((t) => t.name === 'tool_discovery')?.source
+  check(sTd?.id === 'tool-discovery', 'tool_discovery 归本插件自己的供应商 tool-discovery')
+  check(sTd?.label === '工具发现', '供应商展示名是「工具发现」，不是「内核」')
+  check(sTd?.id !== 'core', '本插件的工具不再混进「内核」组')
+
   // 兜底：内核工具集合（即使没走 register 也认得）
   const ctx5 = makeCtx({ tools: [{ name: 'bash', description: '执行命令。' }] })
   apply(ctx5, {})

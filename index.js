@@ -1093,6 +1093,13 @@ const VENDOR_RULES = [
       'load_workspace_dependencies', 'str_replace_editor', 'apply_patch', 'ralph',
     ],
   },
+  // 本插件自己（bundle id: tool-discovery）：入口工具 `tool_discovery`。
+  //
+  // 它曾经只靠 CORE_TOOLS 兜底，于是面板把它和 read/bash 一起塞进「内核」——
+  // 那是本插件的工具，跟宿主内核没有关系。约定表优先于兜底，这里单列一行之后
+  // 三条路径（约定表 / 拦截 / 内核兜底）统一收敛到同一个 id：拦截若捕到
+  // `@dongasai/dsh-tool-discovery`，prettifyName 归一后同样是 `tool-discovery`。
+  { vendor: 'tool-discovery', label: '工具发现', names: ['tool_discovery'] },
   // 官方 web 通道（@deepseek-ai/dsh-web bundle）：web_search / web_fetch
   { vendor: 'web', label: '官方 web', names: ['web_search', 'web_fetch'] },
   // dsh-free-search 插件（bundle id: web-search-free）：免费搜索全家
@@ -1135,8 +1142,10 @@ function sourceByRule(name) {
 /** 已知内核工具（register 拦截未捕获时的兜底，避免误归「其他」）。 */
 const CORE_TOOLS = new Set([
   'read', 'write', 'edit', 'glob', 'grep', 'bash', 'todo_write',
-  'ask_user_question', 'skill', 'present', 'read_image', 'run_code', TOOL_DISCOVERY,
+  'ask_user_question', 'skill', 'present', 'read_image', 'run_code',
 ])
+// 注意 `tool_discovery` **不在这里**：它是本插件自己的工具，已由 VENDOR_RULES
+// 单列成供应商 `tool-discovery`。留在内核集合里会让它在拦截失手时混进「内核」。
 
 /** register 拦截标记，防止 HMR 重载时重复打补丁。 */
 const HOOK_MARK = Symbol('tool-discovery:register-hook')
