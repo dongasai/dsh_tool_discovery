@@ -523,8 +523,12 @@ async function renderPanel(panel, stub, props) {
 
 // ---------------------------------------------------------------- 9. 关闭自动发现开关
 {
-  // 需求（2026-12-05）：项目级开关「关闭自动发现」。面板要能切、保存要带上它，
-  // 关闭态下档位列表要锁住（那时档位由开关决定，逐个改没有意义）。
+  // 需求（2026-12-05，2026-12-07 改语义）：项目级开关「关闭自动发现」。
+  // **语义是「本插件整体退出」**（等价于没装它），所以关闭态下：
+  //   - 面板不能再画三档开关（那仍然是用插件的方式描述工具），行上只挂「未参与」；
+  //   - 分组头的「全部X」状态药丸与整组设档按钮整排不出现；
+  //   - 计数行不再报三档，只说「本插件已不参与档位」；
+  //   - 保存照常可用，但名单一律回写磁盘原样（不吃界面上的任何合成结果）。
   const { workspacePanel, stub } = loadPanels()
   const requests = []
   globalThis.fetch = async (url, options) => {
@@ -547,7 +551,8 @@ async function renderPanel(panel, stub, props) {
   const stateText = stub.walk(rendered.tree).find((node) => typeof node.children?.[0] === 'string'
     && node.children[0].startsWith('开启中：'))
   check(stateText !== undefined, '默认状态下开关旁说明「开启中」及其效果')
-  check(stateText?.props?.title?.includes('tool_discovery 工具本身也随之消失') === true, '开关说明讲清关掉后 tool_discovery 会消失')
+  check(stateText?.props?.title?.includes('本插件整体退出') === true, '开关说明讲清关闭 = 本插件整体退出')
+  check(stateText?.props?.title?.includes('只有 tool_discovery 自己随之消失') === true, '开关说明讲清只有入口工具会消失')
   check(offBanner(rendered.tree) === undefined, '默认状态不显示关闭提示条')
   // 行内档位按钮（排除分组头的「把本供应商全部工具设为…」快捷开关）。
   const bucketButtons = (t) => stub.walk(t).filter((node) => typeof node.props?.['aria-label'] === 'string'
@@ -562,8 +567,15 @@ async function renderPanel(panel, stub, props) {
   const offState = stub.walk(offTree).find((node) => typeof node.children?.[0] === 'string'
     && node.children[0].startsWith('已关闭'))
   check(offState?.props?.title?.includes('不再生成可发现索引') === true, '关闭态的说明给出后果')
-  check(offBanner(offTree) !== undefined, '关闭态显示提示条（说明索引与 tool_discovery 都没了）')
-  check(offBanner(offTree).children[0].includes('tool_discovery 也不会出现在声明里'), '提示条讲清 tool_discovery 不再进声明')
+  check(offBanner(offTree) !== undefined, '关闭态显示提示条')
+  check(offBanner(offTree).children[0].includes('本插件整体退出'), '提示条讲清关闭 = 插件整体退出')
+  check(offBanner(offTree).children[0].includes('所有已注册工具都完整进声明'), '提示条讲清工具全部直通进声明')
+  check(offBanner(offTree).children[0].includes('此前屏蔽过的'), '提示条讲清连屏蔽名单也不再生效')
+  check(!offBanner(offTree).children[0].includes('按「屏蔽」显示'), '提示条不再声称可发现工具被改成屏蔽')
+  // 提示条里讲「列表此刻什么形态」的那句必须跟**数据面**（rowsLocked）对齐，不能跟草稿：
+  // 只拨开关还没保存时列表照旧可编辑，说成「已不可编辑」就是骗人。
+  check(!offBanner(offTree).children[0].includes('不再显示档位，也不可编辑'), '草稿态提示条不谎称列表已锁定')
+  check(offBanner(offTree).children[0].includes('保存后下面的列表会切到「未参与」形态'), '草稿态提示条说明保存后才切形态')
   const offTitleMark = stub.walk(offTree).find((node) => node.children?.[0] === '自动发现已关闭')
   check(offTitleMark !== undefined, '关闭态标题栏挂一枚「自动发现已关闭」角标')
   // 只拨开关、还没保存时，磁盘上的状态仍是「开」，列表照旧可编辑（保存后重新拉数据才锁）。
@@ -590,15 +602,18 @@ async function renderPanel(panel, stub, props) {
   const closedData = () => ({
     ...fixtureData(),
     autoDiscover: { enabled: false, origin: 'workspace', global: true, workspace: false },
-    // 关闭态下原本「可发现」的行会报 bucket=blocked + origin=auto-discover（面板据此区分
-    // 「开关关掉的」与「真写进屏蔽名单的」）。这里把 web_search 从「屏蔽名单」改成这种来源，
-    // 再补一条**磁盘屏蔽名单里没有**的 row（later_tool）：保存时若拿合成档位推导屏蔽名单，
-    // 它就会被误写进 blocked（工作区屏蔽只能加不能解，这条污染是永久的）。
+    // 关闭态的数据面按新语义给出：除了入口工具仍报 blocked + origin=auto-discover
+    // （它随插件退出一起摘掉），其余一律直通报 default + origin=none。
+    //
+    // `later_tool` 是**磁盘屏蔽名单里没有**的一行（原本可发现、关闭后直通）：保存时
+    // 若拿界面上看到的档位推导名单，它就会被误写进 blocked（工作区屏蔽只能加不能解，
+    // 这条污染是永久的）。它同时钉住「关闭态保存必须回写磁盘原样」。
     tools: [
-      ...fixtureData().tools.map((tool) => tool.name === 'web_search'
-        ? { ...tool, bucket: 'blocked', origin: 'auto-discover' }
-        : tool),
-      { name: 'later_tool', bucket: 'blocked', origin: 'auto-discover', summary: '原本可发现', source: { id: 'other', kind: 'local', label: '其他' } },
+      { ...fixtureData().tools[0], bucket: 'default', origin: 'none' },
+      { ...fixtureData().tools[1], bucket: 'default', origin: 'none' },
+      { ...fixtureData().tools[2], bucket: 'blocked', origin: 'auto-discover' },
+      { ...fixtureData().tools[3], bucket: 'default', origin: 'none' },
+      { name: 'later_tool', bucket: 'default', origin: 'none', summary: '原本可发现，关闭后直通', source: { id: 'other', kind: 'local', label: '其他' } },
     ],
   })
   const { workspacePanel: wp2, stub: stub2 } = loadPanels()
@@ -608,19 +623,36 @@ async function renderPanel(panel, stub, props) {
   const closedState = stub2.walk(closed.tree).find((node) => typeof node.children?.[0] === 'string'
     && node.children[0].startsWith('已关闭（'))
   check(closedState?.children?.[0]?.includes('本工作区关闭') === true, '数据面关闭来源是工作区时说明「本工作区关闭」')
-  check(bucketButtons(closed.tree).every((item) => item.props.disabled === true), '数据面已关闭时档位锁住')
-  check(bucketButtons(closed.tree).every((item) => item.props.title?.includes('关闭后整套按需发现停用') === true), '锁住的档位按钮 tooltip 解释原因')
+  // 数据面已关闭时，提示条里那句必须说「已锁定」，不能再画「保存后切换」的大饼。
+  const closedBanner = offBanner(closed.tree)
+  check(closedBanner !== undefined, '数据面已关闭时显示提示条')
+  check(closedBanner.children[0].includes('不再显示档位，也不可编辑'), '数据面已关闭时提示条说明列表已锁定')
+  // 关闭态下三档开关整排**不渲染**：那仍然是用插件的方式描述工具，而关闭后
+  // 工具就是原样全量进声明，没有档位可言（2026-12-07 语义）。
+  check(bucketButtons(closed.tree).length === 0, '数据面已关闭时行内不再渲染三档开关')
   const closedQuick = (t) => stub2.walk(t).filter((node) => typeof node.props?.['aria-label'] === 'string'
     && node.props['aria-label'].startsWith('把本供应商全部工具设为'))
-  check(closedQuick(closed.tree).every((item) => item.props.disabled === true), '数据面已关闭时整组快捷设档也锁住')
-  // 锁住时点档位不改草稿：再渲染一轮，档位仍按数据面（web_search 仍是 blocked）。
-  bucketButtons(closed.tree)[0].props.onClick({ stopPropagation() {} })
-  const stillClosed = stub2.render(closed.panel, closed.props).tree
-  check(bucketButtons(stillClosed).every((item) => item.props.disabled === true), '锁住时点档位不改草稿（重渲染后仍锁住）')
+  check(closedQuick(closed.tree).length === 0, '数据面已关闭时整组设档按钮整排不渲染')
+  // 每行 + 每个分组头各挂一枚「未参与」，tooltip 讲清「插件没处理这个工具」。
+  const offBadges = stub2.walk(closed.tree).filter((node) => node.children?.[0] === '未参与')
+  check(offBadges.length >= 5, '关闭态每个工具行都挂「未参与」说明')
+  check(offBadges.every((node) => node.props?.title?.includes('本插件不再处理这个工具') === true), '「未参与」tooltip 讲清插件不参与')
+  // 分组头的「全部X」状态药丸在关闭态不挂：那时档位不是本插件算出来的。
+  const statePills = stub2.walk(closed.tree).filter((node) => typeof node.props?.['aria-label'] === 'string'
+    && node.props['aria-label'].startsWith('分组状态：'))
+  check(statePills.length === 0, '关闭态分组头不挂「全部X」状态药丸')
+  // 计数行不再报三档。
+  const closedCounts = stub2.walk(closed.tree).find((node) => typeof node.children?.[0] === 'string'
+    && node.children[0].startsWith('共 '))
+  check(closedCounts?.children?.[0]?.includes('本插件已不参与档位') === true, '关闭态计数行不再报三档')
+  check(closedCounts?.children?.[0]?.includes('可发现 ') === false, '关闭态计数行不出现「可发现」')
   const autoPill = stub2.walk(closed.tree).find((node) => typeof node.props?.['aria-label'] === 'string'
     && node.props['aria-label'].startsWith('档位来源：自动发现已关闭'))
-  check(autoPill !== undefined, '原本可发现的行挂「自动发现已关闭」来源角标')
+  check(autoPill !== undefined, '入口工具仍挂「自动发现已关闭」来源角标（它随插件退出摘掉）')
   check(String(autoPill?.props?.style?.border ?? '').includes('--dsw-alias-state-error-primary'), '「自动发现已关闭」角标用错误色（与真屏蔽名单区分）')
+  const nonePill = stub2.walk(closed.tree).find((node) => typeof node.props?.['aria-label'] === 'string'
+    && node.props['aria-label'] === '档位来源：继承全局')
+  check(nonePill === undefined, '直通的行不再挂「继承全局」角标（插件没参与）')
 
   // 关闭态下保存：屏蔽名单必须回写磁盘原样，不能把「因开关而显示成屏蔽」的工具写进去。
   const closedRequests = []
@@ -638,7 +670,8 @@ async function renderPanel(panel, stub, props) {
   const closedPosted = closedRequests.filter((item) => item.body !== undefined).pop()
   check(Array.isArray(closedPosted?.body?.value?.blocked), '关闭态保存照常带 blocked 名单')
   check(closedPosted.body.value.blocked.includes('web_search'), '磁盘上真写过的屏蔽照常保留')
-  check(!closedPosted.body.value.blocked.includes('later_tool'), '因开关显示成屏蔽的工具不会被写进屏蔽名单（不吃合成档位）')
+  check(!closedPosted.body.value.blocked.includes('later_tool'), '关闭后直通的工具不会被写进屏蔽名单（不吃界面合成结果）')
+  check(closedPosted.body.value.default.length === 1 && closedPosted.body.value.default[0] === 'mcp__mail__send', '关闭态保存回写磁盘原样的默认名单（不按界面推导）')
   // 用户没动开关（关闭是数据面来的）时不写这个字段：Host 侧沿用磁盘原值，
   // 不会把「跟随全局关闭」的工作区钉成显式关闭。
   check(closedPosted.body.value.autoDiscover === undefined, '没动开关时不写 autoDiscover（不把跟随全局钉成显式值）')

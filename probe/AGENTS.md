@@ -14,6 +14,7 @@
 | 2026-12-04T18:20:00+08:00 | 用例段 15 整段重写（入口工具可屏蔽） | Host 语义从「`tool_discovery` 钉死默认档」改为「可以是默认可用或屏蔽，永不可发现」，原用例段 14 的断言全部反过来：① 全局 / 工作区 / 插件配置三处 `blocked` 写 `tool_discovery` 现在**真的生效**——`stepDeclarations` 里它必须消失；② guard 同步拒绝（三处一致才算屏蔽）；③ 面板数据面 `bucket === 'blocked'`、`blockedTools` 保留它、`defaultTools` 不再有它、工作区视图 `origin === 'workspace'`；④ 路由 POST 一份含它的屏蔽名单，落盘保留屏蔽且不同时写进默认；⑤ 从没有任何策略写过它时兜底成 `default`（不会掉进可发现），来源如实报 `none`；⑥ 索引工具行永不列它。段号顺延（旧 15 → 14，旧 16 → 16、17 → 17 不变）。`client.mjs` 85 → 83 项：钉死行只读改为「入口工具两档」——断言有「默认可用」「屏蔽」、**没有**「可发现」、挂「入口」说明且 tooltip 讲清原因、不再有「固定」角标。三份探针全绿 |
 | 2026-12-05T01:15:00+08:00 | 新增用例段 18（关闭自动发现） | `probe.mjs` 147 → 176 项：声明里 `tool_discovery` 与非默认可用工具都消失、默认可用档不受影响、索引段落整段为空（`''`，不是「列得少」）、guard 三处一致拒绝、数据面 `autoDiscover.enabled/origin` 与行 `origin=auto-discover`、工作区未写时跟随全局、工作区显式开启覆盖全局关闭、插件配置 `autoDiscover:false` 同样生效、写入路由带/不带 `autoDiscover` 两种落盘（不带时沿用磁盘原值）、全局落盘不把屏蔽后的入口写回默认。`client.mjs` 83 → 113 项（用例段 9）：开关文案与说明、点击后角标/提示条、草稿态关闭时档位仍可编辑（磁盘未保存）、数据面关闭时档位与整组开关锁住且 tooltip 解释原因、锁住时点档位不改草稿、保存体带 `autoDiscover:false`、数据面已关闭时的来源文案与「自动发现已关闭」角标（错误色）、关闭态保存不吃合成档位（不把开关造成的屏蔽写进 blocked 名单）。八条变异验证：删索引清空 / 关闭时桶不清 / 写入不沿用磁盘开关 / 面板保存不带开关 / guard 不拦 / 档位不锁 / 保存吃合成档位 / 工作区不覆盖全局 |
 | 2026-12-05T03:20:00+08:00 | 发版 v0.3.0（行数口径校正） | 两份探针断言数随 12-04 / 12-05 两次改动落到 176 / 113；「相关文件清单」的**估算**行数（约 680 行）换成实测 `647` 行，与根 `AGENTS.md` 同一份数字对齐 |
+| 2026-12-07T21:50:00+08:00 | 用例段 18 改写为「卸载等效」语义 | `probe.mjs` 176 → **182** 项：原断言「关闭后原本可发现的工具也不进声明」整段反过来——现在它们**直通进声明**；新增「连屏蔽名单写过的 `danger_tool` 也直通」（fixture 的 `blocked` 从 `[]` 改成 `['danger_tool']`，否则那条断言是空跑）、「guard 只拦入口工具」「直通行 `origin=none`」「默认档 `origin=none`」「`counts.discoverable=0`」，以及**关闭态 `buildIndex` 根本不调 `ctx.tools.schemas()`**——这条是补 M3 漏网的：原先只断言「索引为空」，但关闭态桶里已无 `discoverable`，索引顺带就空了，去掉提前返回照样通过（假绿），改用 `schemas` 调用计数才钉得住。`client.mjs` 113 → **126** 项：关闭态从「档位按钮 `disabled`」改为「三档开关、状态药丸、整组按钮**整排不渲染**」，新增「每行/分组头挂 `未参与`」「计数行不报三档」「直通行不挂来源角标」三类断言；原来的「锁住时点档位不改草稿」随按钮消失而删除（探针会 TypeError，已换成「不渲染即不可点」）。九条变异验证全部被抓住 |
 
 ---
 
@@ -33,8 +34,8 @@
 ## 入口与启动
 
 ```bash
-node probe/probe.mjs      # Host 半边主探针，176 项断言，末尾打印 "probe: 176 项全部通过"
-node probe/client.mjs     # 浏览器半边探针，113 项断言，末尾打印 "client probe: 113 项全部通过"
+node probe/probe.mjs      # Host 半边主探针，182 项断言，末尾打印 "probe: 182 项全部通过"
+node probe/client.mjs     # 浏览器半边探针，126 项断言，末尾打印 "client probe: 122 项全部通过"
 node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他」残留
 ```
 
@@ -81,7 +82,7 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 | 15 | 入口工具语义（可屏蔽，永不「可发现」） | 全局 / 工作区 / 插件配置三处 blocked 都真的让 `tool_discovery` 从声明里消失、guard 同步拒绝、面板数据面 `bucket=blocked` 且 `origin=workspace`、落盘保留屏蔽且不同时留默认、索引工具行不列它、没被任何层写过时兜底成默认可用 |
 | 16 | 名单新鲜度（默认可用的真含义） | 「策略晚落盘」：`agent/created` 之后才写工作区策略，下一次 `resolve` 就按新策略算（不吃旧名单）；「注册晚到」：`resolve` 之后才注册的工具，在**同一个** toolSet 的 `view()` 里就可见；`tools/change` 要刷新到 `agents.list()` 里的每个 agent；`list()` 抛异常时失败开放；`dispose` 过的 agent 不因 `tools/change` 被重新收窄 |
 | 17 | 面板工具全集作用域 | 工作区视图只并同工作区的活 agent（跨工作区会话作用域工具双向不泄漏）、显式 `workspacePath` 同结论、全局面板仍并全部活 agent、`list()` 滞后的会话按 `sessionId` 也并进来 |
-| 18 | 关闭自动发现（总开关） | 关掉后 `tool_discovery` 与非默认可用工具真的从声明消失、索引段落整段为空、guard 三处一致、默认可用档不受影响、数据面开关状态与来源、工作区跟随/覆盖全局、插件配置关闭、写入路由带与不带 `autoDiscover` 的落盘语义 |
+| 18 | 关闭自动发现（总开关，**卸载等效**） | 关掉后**所有工具（含此前屏蔽名单里的）都直通进声明**、只有 `tool_discovery` 自己消失、索引段落整段为空**且不枚举工具表**（用 `schemas` 调用计数钉住）、guard 只拦入口工具、数据面开关状态与来源、直通行 `origin=none`、`counts.discoverable=0`、工作区跟随/覆盖全局、插件配置关闭、写入路由带与不带 `autoDiscover` 的落盘语义 |
 
 `probe.mjs` 的 `TOOLS` 假表：`read` / `bash` / `web_search` / `mcp__mail__send` / `danger_tool`。
 
@@ -148,8 +149,8 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 
 ## 相关文件清单
 
-- `probe/probe.mjs` — Host 半边主探针（1123 行，176 项断言，18 个用例段）
-- `probe/client.mjs` — 浏览器半边探针（最小 React 桩，647 行 / 113 项断言）
+- `probe/probe.mjs` — Host 半边主探针（1149 行，182 项断言，18 个用例段）
+- `probe/client.mjs` — 浏览器半边探针（最小 React 桩，680 行 / 126 项断言）
 - `probe/universe.mjs` — 工具全集分组模拟（86 行）
 - `probe/universe-tools.json` — 工具名快照（109 项）
 - `probe/.tmp/` — 运行期临时产物（忽略，不提交）

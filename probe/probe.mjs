@@ -964,31 +964,55 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
 
 // ---------------------------------------------------------------- 18. 关闭自动发现（总开关）
 {
-  // 需求（2026-12-05）：项目级开关「关闭自动发现」。关掉后整套按需发现停用——
-  // 不再对上下文做发现处理、可发现索引整段消失、tool_discovery 工具本身也消失。
+  // 需求（2026-12-05，2026-12-07 改语义）：项目级开关「关闭自动发现」。
+  //
+  // **语义是「本插件整体退出」，等价于没装这个插件**，而不是「换一套规则继续裁」：
+  //   - 所有已注册工具原样直通，完整 schema 进声明；
+  //   - 用户此前写进屏蔽名单的名字同样直通（插件退出了就无权再收窄）——2026-12-07
+  //     用户明确拍板「相当于插件被卸载」，所以连显式屏蔽都不再生效；
+  //   - 唯一消失的是本插件自己的入口 `tool_discovery`（它还留着，插件就没退出）；
+  //   - 索引段落整段不生成（不再对上下文内容做发现处理）。
   // 表里 → 声明里 → guard 三处都要一致，任何一处漏了都算「假关闭」。
   const ws = join(tmp, 'ws-auto-off')
   mkdirSync(join(ws, '.dsh'), { recursive: true })
   // 先按开着的状态写一份「入口工具在默认档、web_search 在默认档」的策略，
   // 模拟关掉之前用户就是这么用的（磁盘上还写着 tool_discovery 是默认可用）。
+  // 屏蔽名单里特意放一个：关闭后它必须**直通**——插件退出了就无权继续收窄，
+  // 这是 2026-12-07 拍板的「卸载等效」语义，不是「换成屏蔽」。
   writeFileSync(join(ws, '.dsh', 'tool-policy.json'), JSON.stringify({
-    default: ['web_search'], blocked: [], autoDiscover: false,
+    default: ['web_search'], blocked: ['danger_tool'], autoDiscover: false,
   }))
   const ctx = boot({ stepAdmission: true })
   const agent = { id: 's-auto-off', session: { header: { cwd: ws } } }
   const declared = await stepDeclarations(ctx, agent)
   check(!declared.includes('tool_discovery'), '关闭自动发现后 tool_discovery 真的从声明里消失')
-  check(!declared.includes('mcp__mail__send'), '关闭后原本可发现的工具也不进声明')
+  check(declared.includes('mcp__mail__send'), '关闭后原本可发现的工具直接直通进声明（插件不再处理它）')
+  check(declared.includes('danger_tool'), '关闭后连被屏蔽名单写过的工具也直通（真·卸载等效）')
   check(declared.includes('web_search'), '默认可用档的工具不受开关影响（不用发现也直接给）')
   check(declared.includes('read') && declared.includes('bash'), '全局默认档照常可见')
 
   // 索引段落整段不输出：不是「列得少」，是一个字都不加。
   const index = ctx.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent })
   check(index === '', '关闭后不再生成可发现索引（提示词里一个字都不加）')
+  // 更进一步：关闭时连工具表都不枚举——「不再对上下文内容做发现处理」的硬证据。
+  // 光靠「桶里没有可发现工具所以索引是空的」也能得到空串，但那是**顺带**为空；
+  // 这里钉住的是 buildIndex 在关闭态**根本不调用** schemas。
+  const section = ctx.__.sections.find((item) => item.name === 'tool-discovery:index')
+  const originalSchemas = ctx.tools.schemas
+  let enumerated = 0
+  ctx.tools.schemas = (...args) => {
+    enumerated += 1
+    return originalSchemas.apply(ctx.tools, args)
+  }
+  const offIndexAgain = section.text({ agent })
+  ctx.tools.schemas = originalSchemas
+  check(offIndexAgain === '', '关闭态再算一次索引仍是空串')
+  check(enumerated === 0, '关闭态 buildIndex 不枚举工具表（连 schemas 都不调）')
 
-  // guard 同步拒绝：入口工具按屏蔽处理，普通可发现工具本来就不在声明里。
+  // guard：只拒绝本插件自己的入口工具；其余一律放行（插件退出后不再拦任何东西）。
   check(ctx.__.guards[0]({ name: 'tool_discovery', agent }) !== undefined, '关闭后 guard 拒绝 tool_discovery')
-  check(ctx.__.guards[0]({ name: 'mcp__mail__send', agent }) !== undefined, '关闭后 guard 拒绝原本可发现的工具')
+  check(ctx.__.guards[0]({ name: 'mcp__mail__send', agent }) === undefined, '关闭后 guard 放行原本可发现的工具')
+  check(ctx.__.guards[0]({ name: 'danger_tool', agent }) === undefined, '关闭后 guard 连原屏蔽名单里的工具也放行')
   check(ctx.__.guards[0]({ name: 'read', agent }) === undefined, '关闭后 guard 仍放行默认可用档')
 
   // 面板数据面：开关状态与来源要如实给出；原本可发现的行报「自动发现已关闭」来源。
@@ -1002,10 +1026,12 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   check(data.body.workspace?.autoDiscover === false, '工作区层原值随数据面返回')
   const row = (name) => data.body.tools.find((item) => item.name === name)
   check(row('tool_discovery')?.bucket === 'blocked', '面板把关闭后的 tool_discovery 报成屏蔽')
-  check(row('tool_discovery')?.origin === 'auto-discover', '来源角标说明是开关关掉的（不是屏蔽名单）')
-  check(row('mcp__mail__send')?.bucket === 'blocked', '原本可发现的工具在关闭后也报屏蔽')
-  check(row('read')?.bucket === 'default', '默认可用档的档位不受影响')
-  check(row('read')?.origin === 'global', '默认可用档的来源仍按名单如实报')
+  check(row('tool_discovery')?.origin === 'auto-discover', '来源角标说明是插件退出摘掉的（不是屏蔽名单）')
+  check(row('mcp__mail__send')?.bucket === 'default', '原本可发现的工具在关闭后报「默认可用」（直通）')
+  check(row('mcp__mail__send')?.origin === 'none', '直通的行不报任何来源（插件没参与）')
+  check(row('read')?.bucket === 'default', '默认可用档仍是默认可用')
+  check(row('read')?.origin === 'none', '关闭态下连默认档也不再报「继承全局」（插件已不参与）')
+  check(data.body.counts.discoverable === 0, '关闭态数据面里没有「可发现」这一档（0 个）')
 
   // 工作区没写过 autoDiscover 时跟随全局：全局关 → 工作区视图也关。
   rmSync(join(ws, '.dsh', 'tool-policy.json'), { force: true })

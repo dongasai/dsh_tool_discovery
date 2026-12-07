@@ -893,15 +893,18 @@ export function apply(ctx, config = {}) {
  *
  * ## 「关闭自动发现」总开关
  *
- * 开关关掉时（`workspace.autoDiscover ?? global.autoDiscover === false`），本插件**完全退出**：
+ * 开关关掉时（`workspace.autoDiscover ?? global.autoDiscover === false`），本插件**整体退出**，
+ * 语义等价于「这个插件没装」，而不是「换一套规则继续裁」：
  *
- * - 不再生成 `<available-tools-index>` 段落（`buildIndex` 直接返回空串，提示词里一个字都不加）；
- * - 除默认可用档之外的工具一律按**屏蔽**处理——它们本来只能靠索引 + `tool_discovery`
- *   才拿得到，现在两条路都没了，继续显示成「可发现」只会误导；
- * - `tool_discovery` 自己也随之消失（它不在默认名单里，兜底不再抬成默认可用），
- *   执行闸同步拒绝——「入口工具消失」是真的消失，不是界面隐藏。
+ * - 所有已注册的工具**原样直通**——一律按默认可用处理，声明里拿到完整 schema。
+ *   用户此前写进屏蔽名单的名字同样直通：插件退出后它无权再收窄任何东西
+ *   （2026-12-07 用户拍板：「相当于插件被卸载」，不是「换成屏蔽」）。
+ * - 只有 `tool_discovery` 自己消失（见下）——它是本插件的入口，插件退出了入口自然不存在。
+ * - 不再生成 `<available-tools-index>` 段落（`buildIndex` 直接返回空串），
+ *   也不再有任何激活状态参与判定。
  *
- * 默认可用档的工具不受影响：那本来就是「不用发现也直接给」的那一档。
+ * 为什么入口工具必须跟着消失：只要 `tool_discovery` 还在声明里，模型就仍可能调它、
+ * 插件就必须继续维护索引与激活状态——那就不叫退出。反过来，卸载插件时它本来也不存在。
  *
  * @param {object} parts - `{ global, workspace, workspacePath, activated }`。
  * @returns 策略视图：`bucketOf` / `originOf` / `autoDiscover` / `autoOrigin` / 预算与各层原值。
@@ -924,17 +927,19 @@ function makePolicyView(parts) {
     autoDiscover,
     autoOrigin,
     bucketOf(toolName) {
+      if (autoDiscover === false) {
+        // 总开关关掉：插件整体退出，等价于「没装这个插件」。
+        // 因此任何工具都不再被本插件收窄——**包括用户此前写进屏蔽名单的名字**：
+        // 插件退出了就无权继续裁上下文，全部按默认可用直通（2026-12-07 用户拍板）。
+        //
+        // 这条必须**先于**屏蔽名单判定：屏蔽名单本身也是本插件的策略，插件退出后
+        // 它一并不生效。唯一例外是本插件自己的入口工具——它还留在声明里，模型就会
+        // 继续调它、插件就得继续维护索引与激活状态，那就不叫退出。
+        if (NEVER_DISCOVERABLE.has(toolName)) return 'blocked'
+        return 'default'
+      }
       // 屏蔽优先：用户可以明确关掉 tool_discovery（不再需要按需发现时）。
       if (blocked.has(toolName)) return 'blocked'
-      if (autoDiscover === false) {
-        // 总开关关掉：整套按需发现停用。入口工具与其余「只能靠发现机制拿到」的工具
-        // 一起消失；只有默认可用档（不用发现也直接给的那一档）保持不变。
-        // 注意入口工具要**先于**默认名单判定：磁盘上可能还写着它是默认可用
-        // （关掉开关前用户就是这么用的），关掉后它必须跟着消失。
-        if (NEVER_DISCOVERABLE.has(toolName)) return 'blocked'
-        if (defaults.has(toolName)) return 'default'
-        return 'blocked'
-      }
       if (activated.has(toolName)) return 'default'
       if (defaults.has(toolName)) return 'default'
       // 入口工具不允许掉进「可发现」：那它自己就调不到了。兜底改成默认可用。
@@ -949,19 +954,17 @@ function makePolicyView(parts) {
      *
      * @param toolName - 工具名。
      * @returns `'workspace' | 'session' | 'global' | 'auto-discover' | 'none'`。
-     *   `auto-discover` = 因为总开关关掉才落到屏蔽（不是任何一层的屏蔽名单写的）；
-     *   `none` = 没有任何一层显式写过它（落在「其余一律可发现」的兜底）。
+     *   `auto-discover` = 关闭态下本插件的入口工具（它随插件退出一起被摘掉）；
+     *   `none` = 没有任何一层显式写过它（落在「其余一律可发现」的兜底，或关闭态下的直通）。
      */
     originOf(toolName) {
-      if (blocked.has(toolName)) return workspaceBlocked.has(toolName) ? 'workspace' : 'global'
       if (autoDiscover === false) {
-        // 与 bucketOf 逐条对齐：关掉后激活不再生效，只认默认名单的两层。
-        if (!NEVER_DISCOVERABLE.has(toolName)) {
-          if (workspaceDefault.has(toolName)) return 'workspace'
-          if (global.defaultTools.has(toolName)) return 'global'
-        }
-        return 'auto-discover'
+        // 与 bucketOf 逐条对齐：关掉后插件整体退出，谁都不是「本工作区/全局设定的默认」。
+        // 入口工具报 `auto-discover`（= 因为它自己在关闭态下被摘掉），其余一律 `none`
+        // （= 没有哪一层管它，它就是直通）。面板据此不再挂「继承全局」之类的角标。
+        return NEVER_DISCOVERABLE.has(toolName) ? 'auto-discover' : 'none'
       }
+      if (blocked.has(toolName)) return workspaceBlocked.has(toolName) ? 'workspace' : 'global'
       if (activated.has(toolName)) return 'session'
       if (workspaceDefault.has(toolName)) return 'workspace'
       if (global.defaultTools.has(toolName)) return 'global'

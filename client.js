@@ -45,9 +45,21 @@
   /** 入口工具旁那枚提示的 tooltip 文案。 */
   const ENTRY_HINT = '该工具是插件入口：可以是默认可用或屏蔽，但不能设为可发现（不进声明就没人能调它）'
 
-  /** 「关闭自动发现」开关的说明：关掉会发生什么，讲清楚给用户看。 */
-  const AUTO_DISCOVER_HINT = '关闭后整套按需发现停用：不再生成可发现索引、不再对上下文做发现处理，'
-    + 'tool_discovery 工具本身也随之消失（默认可用档的工具不受影响）'
+  /**
+   * 「关闭自动发现」开关的说明：关掉会发生什么，讲清楚给用户看。
+   *
+   * 语义是**插件整体退出**（等价于没装它），不是「换一套规则继续裁」：
+   * 所有已注册工具都完整进声明，连此前写进屏蔽名单的名字也直通；
+   * 唯一消失的是本插件自己的入口 `tool_discovery`。
+   */
+  const AUTO_DISCOVER_HINT = '关闭后本插件整体退出，等价于没装它：不再生成可发现索引、'
+    + '不再对任何工具做档位处理（所有已注册工具都完整进声明，含你此前屏蔽过的），'
+    + '只有 tool_discovery 自己随之消失'
+
+  /** 关闭态下工具行右侧那枚说明：讲清「没被处理」而不是「被设成了某一档」。 */
+  const AUTO_OFF_BADGE = '未参与'
+  const AUTO_OFF_BADGE_HINT = '自动发现已关闭，本插件不再处理这个工具：它按宿主原本的方式'
+    + '完整进声明，这里不显示档位'
 
   /**
    * 三档的展示顺序、文案与一句话说明。
@@ -72,7 +84,7 @@
     session: { label: '会话', hint: '本会话里被 tool_discovery 激活，临时提到默认可用' },
     global: { label: '继承全局', hint: '这一档继承全局策略，当前工作区没有单独设置' },
     none: { label: '继承全局', hint: '全局与本工作区都没有显式设置它，落在默认可发现档' },
-    'auto-discover': { label: '自动发现已关闭', hint: '自动发现总开关关掉了，这一档因此按屏蔽处理（不是任何一个屏蔽名单写的）' },
+    'auto-discover': { label: '自动发现已关闭', hint: '自动发现已关闭，本插件的入口工具随插件退出一起消失（不是任何屏蔽名单写的）' },
   }
 
   /**
@@ -354,10 +366,9 @@
           const save = async () => {
             if (draft === undefined) return
             /**
-             * Host 侧自动发现处于关闭态时，数据面把所有「非默认可用」的工具报成屏蔽——
-             * 那是**合成结果**，不是用户写过的屏蔽名单。拿它推导 blocked 会把每个可发现工具
-             * 都写进屏蔽名单（工作区屏蔽只能加不能解，这条污染会永久留下）。
-             * 所以关闭态下保存一律回写磁盘上的原始名单，只应用开关本身的变化。
+             * 自动发现处于关闭态时，本插件不参与任何工具的档位——此时界面上根本没有档位可言。
+             * 保存只能**回写磁盘上的原始名单**（外加开关本身的变化），绝不能拿界面上的
+             * 任何东西反推名单：工作区 blocked 只能加不能解，一次误写就是永久污染。
              */
             const dataAutoOff = data?.autoDiscover?.enabled === false
             const rawDefaults = isGlobal
@@ -436,6 +447,7 @@
           const filtered = data.tools.filter((tool) => query === '' || tool.name.toLowerCase().includes(query.toLowerCase()))
           const counters = { default: 0, discoverable: 0, blocked: 0 }
           for (const bucket of Object.values(draft ?? {})) counters[bucket] += 1
+          /* 注意：关闭态下 counters 不参与展示（见标题栏计数行）——那时三档没有意义。 */
 
           const sourceLabel = (source) => {
             if (!source) return '其他'
@@ -568,7 +580,9 @@
               h('h3', { style: S.title }, isGlobal ? '工具自动发现' : '工具发现·工作区'),
               autoOff ? h('span', { style: S.pinned, title: AUTO_DISCOVER_HINT }, '自动发现已关闭') : null,
               h('span', { style: S.counts },
-                `共 ${data.counts.total} · 默认可用 ${counters.default} · 可发现 ${counters.discoverable} · 屏蔽 ${counters.blocked}`),
+                autoOff
+                  ? `共 ${data.counts.total} · 本插件已不参与档位（全部完整进声明）`
+                  : `共 ${data.counts.total} · 默认可用 ${counters.default} · 可发现 ${counters.discoverable} · 屏蔽 ${counters.blocked}`),
               h('span', { style: S.spacer }),
               h('button', {
                 style: S.button,
@@ -586,7 +600,7 @@
               h('span', { style: S.switchLabel }, '关闭自动发现'),
               h('span', { style: S.switchState, title: AUTO_DISCOVER_HINT },
                 autoOff
-                  ? `已关闭（${autoOriginText}）：不再生成可发现索引，tool_discovery 已屏蔽`
+                  ? `已关闭（${autoOriginText}）：本插件整体退出，工具全部完整进声明，仅入口工具消失`
                   : '开启中：可发现工具在提示词索引里留一行，调 tool_discovery 激活'),
               h('button', {
                 type: 'button',
@@ -598,9 +612,14 @@
               }, autoOff ? '已关闭' : '已开启')),
             autoOff
               ? h('p', { style: S.autoOff, role: 'status' },
-                '自动发现已关闭：提示词里不再有可发现工具索引，tool_discovery 也不会出现在声明里；'
-                + '下面列表里原本「可发现」的工具按「屏蔽」显示（默认可用档不受影响）。'
-                + '保存后下一轮请求生效。')
+                '自动发现已关闭：本插件整体退出，等价于没装它——所有已注册工具都完整进声明'
+                + '（含你此前屏蔽过的名字，关闭期间本插件不再收窄任何工具），'
+                + '提示词里也不再有可发现工具索引；只有 tool_discovery 自己随之消失。'
+                // 下面这句说的是**列表此刻的形态**，所以要跟 rowsLocked（数据面）而不是 autoOff
+                // （草稿）对齐：只拨开关还没保存时列表照旧可编辑，别在提示条里先把它说死。
+                + (rowsLocked
+                  ? '下面的列表仅作参考，不再显示档位，也不可编辑。保存后下一轮请求生效。'
+                  : '保存后下面的列表会切到「未参与」形态，下一轮请求随之生效。'))
               : null,
             h('p', { style: S.note }, isGlobal
               ? '这里的名单是所有工作区的底；工作区只能在此基础上追加屏蔽，不能解屏蔽。'
@@ -626,7 +645,9 @@
                  * 混档或空组不挂——没有「一致的档位」可说。文案取档位的展示名，
                  * 与行内三档开关保持同一套措辞。
                  */
-                const uniformBucket = uniformBucketOf(group)
+                // 关闭态下本插件不参与，分组头也不能再报「本组全部为某一档」——
+                // 那时档位是插件退出后宿主原本的样子，不是本插件算出来的。
+                const uniformBucket = rowsLocked ? undefined : uniformBucketOf(group)
                 const uniformLabel = uniformBucket === undefined
                   ? undefined
                   : BUCKETS.find((bucket) => bucket.id === uniformBucket)?.label
@@ -641,7 +662,9 @@
                  * 策略单独设定的（读 Host 的 `origin`）。全局面板不挂——那里没有
                  * 「本工作区」这回事，与行内来源角标保持一致。
                  */
-                const workspaceCount = group.items.filter((tool) => tool.origin === 'workspace').length
+                const workspaceCount = rowsLocked
+                  ? 0
+                  : group.items.filter((tool) => tool.origin === 'workspace').length
                 const groupOriginPill = isGlobal || workspaceCount === 0 ? null : h('span', {
                   key: 'gorigin:' + group.id,
                   style: S.originOwn,
@@ -663,19 +686,21 @@
                 statePill,
                 groupOriginPill,
                 h('span', { style: S.spacer }),
-                h('span', { style: { display: 'inline-flex', gap: '4px' } },
-                  BUCKETS.map((bucket) => h('button', {
-                    key: bucket.id,
-                    type: 'button',
-                    style: S.quick,
-                    disabled: rowsLocked,
-                    title: rowsLocked ? AUTO_DISCOVER_HINT : `${bucket.hint}（点此把本组全部工具设为「${bucket.label}」）`,
-                    'aria-label': `把本供应商全部工具设为${bucket.label}`,
-                    onClick: (event) => {
-                      event.stopPropagation()
-                      setBucketForGroup(group, bucket.id)
-                    },
-                  }, `全部设为${bucket.label}`))))
+                // 关闭态下整组设档按钮整排不渲染：插件不参与，没有「档」可设。
+                rowsLocked
+                  ? h('span', { style: S.pinned, title: AUTO_OFF_BADGE_HINT }, AUTO_OFF_BADGE)
+                  : h('span', { style: { display: 'inline-flex', gap: '4px' } },
+                    BUCKETS.map((bucket) => h('button', {
+                      key: bucket.id,
+                      type: 'button',
+                      style: S.quick,
+                      title: `${bucket.hint}（点此把本组全部工具设为「${bucket.label}」）`,
+                      'aria-label': `把本供应商全部工具设为${bucket.label}`,
+                      onClick: (event) => {
+                        event.stopPropagation()
+                        setBucketForGroup(group, bucket.id)
+                      },
+                    }, `全部设为${bucket.label}`))))
                 const rows = isCollapsed ? [] : group.items.map((tool) => {
                   // 每个工具算一次来源角标，别在 JSX 里重复调用。
                   const origin = originOf(tool)
@@ -688,10 +713,16 @@
                   },
                     h('span', { style: S.name, title: tool.name }, tool.name),
                     h('span', { style: S.summary, title: tool.summary }, tool.summary),
-                    // 入口工具（tool_discovery）不渲染「可发现」那一档：它一旦不进声明，
-                    // 模型就没有任何入口去激活别的工具，可发现对它等于调不到的死档。
-                    // 其余两档（默认可用 / 屏蔽）照常可选，旁边挂一枚说明。
-                    NEVER_DISCOVERABLE.has(tool.name)
+                    // 磁盘上已关闭时，本插件**不再处理**任何工具（等价于没装它）：
+                    // 这时不能再画三档开关——那仍然是在「按插件的方式描述工具」，
+                    // 而关闭态下工具就是原样全量进声明，没有档位可言。
+                    // 只挂一枚「未参与」，点击无效、tooltip 讲清为什么。
+                    rowsLocked
+                      ? h('span', { style: S.pinned, title: AUTO_OFF_BADGE_HINT }, AUTO_OFF_BADGE)
+                      // 入口工具（tool_discovery）不渲染「可发现」那一档：它一旦不进声明，
+                      // 模型就没有任何入口去激活别的工具，可发现对它等于调不到的死档。
+                      // 其余两档（默认可用 / 屏蔽）照常可选，旁边挂一枚说明。
+                      : (NEVER_DISCOVERABLE.has(tool.name)
                       ? h('span', { style: S.seg },
                         BUCKETS.filter((bucket) => bucket.id !== 'discoverable').map((bucket) => h('button', {
                           key: bucket.id,
@@ -712,9 +743,11 @@
                           'aria-label': `${tool.name} 设为${bucket.label}：${bucket.hint}`,
                           style: (draft?.[tool.name] ?? tool.bucket) === bucket.id ? S.segOn : S.segOff,
                           onClick: () => setBucket(tool.name, bucket.id),
-                        }, bucket.label))),
+                        }, bucket.label)))),
                     // 档位来源角标：工作区面板才显示（全局面板里没有「继承」这回事）。
-                    isGlobal || origin === undefined ? null : h('span', {
+                    // 关闭态下直通的行（`none`）不挂角标——插件没参与，说「继承全局」是错的；
+                    // 只有入口工具那枚 `auto-discover` 保留，用来说明它是随插件退出摘掉的。
+                    isGlobal || origin === undefined || (rowsLocked && origin.auto !== true) ? null : h('span', {
                       style: origin.own ? S.originOwn : (origin.auto ? S.originAuto : S.origin),
                       title: origin.hint,
                       'aria-label': `档位来源：${origin.label}`,
