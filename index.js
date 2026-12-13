@@ -519,8 +519,8 @@ export function apply(ctx, config = {}) {
    * 恢复会话 / 重启宿主后不会再投第二遍。
    */
 
-  /** 进程内快路径：已经投递成功过的 agent。 */
-  const announcedAgents = new WeakSet()
+  /** 进程内快路径：agent → 已经投递成功的正文（正文没变就不再投）。 */
+  const announcedTexts = new WeakMap()
 
   /** 正在投递中的 agent：同一轮多次组装并发时只投一条。 */
   const announcingAgents = new WeakSet()
@@ -598,15 +598,18 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * 会话历史或待投队列里是否已经有索引标记。
+   * 会话历史与待投队列里已有的索引标记正文（最后一条为准）。
    *
    * `session.ownEvents()` 与 OpenViking 同款：只算本会话自己的事件，不含 seed/继承前缀；
    * 老宿主没有这个 API 时退回 `session.events` 并跳过 `header.seedLength`。
    *
+   * 返回正文而不是布尔值：索引内容变了（策略改动、插件升级）时可以补一条新的，
+   * 内容没变则一条都不补——恢复会话不会因为「历史上有一条」就永远不再更新。
+   *
    * @param agent - 目标 agent。
-   * @returns {boolean}
+   * @returns {string | null} 已投正文；没有标记时 null。
    */
-  function hasIndexAnnouncement(agent) {
+  function existingIndexAnnouncement(agent) {
     const session = agent?.session
     let events = []
     try {
@@ -616,9 +619,29 @@ export function apply(ctx, config = {}) {
     } catch {
       events = []
     }
-    if (events.some((event) => event?.type === 'user/message' && isIndexAnnouncement(event.data))) return true
+    let text = null
+    for (const event of events) {
+      if (event?.type !== 'user/message' || !isIndexAnnouncement(event.data)) continue
+      text = announcementTextOf(event.data) ?? text
+    }
     const inbox = agent?.inbox
-    return [inbox?.nextTurn, inbox?.nextStep].some((list) => (list ?? []).some(isIndexAnnouncement))
+    for (const list of [inbox?.nextTurn, inbox?.nextStep]) {
+      for (const message of list ?? []) {
+        if (!isIndexAnnouncement(message)) continue
+        text = announcementTextOf(message) ?? text
+      }
+    }
+    return text
+  }
+
+  /**
+   * 一条标记消息的正文文本。
+   * @param message - 消息对象。
+   * @returns {string | null} 第一段文本；不是文本消息时 null。
+   */
+  function announcementTextOf(message) {
+    const block = (message?.content ?? [])[0]
+    return block?.type === 'text' && typeof block.text === 'string' ? block.text : null
   }
 
   /**
@@ -627,7 +650,8 @@ export function apply(ctx, config = {}) {
    * 正文就是**现算的索引本身**：GUI 里点开能看到每个可发现工具的名字与一句话说明，
    * 和 system prompt 段落里的那份同源——只报「已注入」等于让人再去别处找。
    *
-   * 投递成功后进 {@link announcedAgents}；失败只 warn 一次、不占位，下一步还能重试，
+   * 投递成功后把正文记进 {@link announcedTexts}（正文没变就不再投，变了——策略调整或插件升级——补一条新的）；
+   * 失败只 warn 一次、不占位，下一步还能重试，
    * 且不影响索引段落 / 准入闸这些真正管用的部分。
    *
    * @param agent - 目标 agent。
@@ -637,12 +661,15 @@ export function apply(ctx, config = {}) {
   function announceIndex(agent, text) {
     if (!agent || typeof agent.inject !== 'function') return
     if (typeof text !== 'string' || text === '') return
-    if (announcedAgents.has(agent) || announcingAgents.has(agent)) return
+    if (announcingAgents.has(agent)) return
+    const messageText = `${INDEX_ANNOUNCEMENT_LEAD}\n${text}`
+    // 快路径：本进程刚投过同一份正文，连会话历史都不用翻（每一步组装都会走到这里）。
+    if (announcedTexts.get(agent) === messageText) return
     // 构造器已经解析失败过：同一进程里不会再变，别每个 step 都白跑一趟。
     if (createUserMessageWarned) return
-    if (hasIndexAnnouncement(agent)) {
-      // 恢复会话 / 重启后已经投过：记进快路径，之后连历史都不用再翻。
-      announcedAgents.add(agent)
+    if (existingIndexAnnouncement(agent) === messageText) {
+      // 恢复会话 / 重启后正文没变：记进快路径，之后不再翻历史。
+      announcedTexts.set(agent, messageText)
       return
     }
     announcingAgents.add(agent)
@@ -657,10 +684,10 @@ export function apply(ctx, config = {}) {
           return
         }
         agent.inject(createUserMessage({
-          content: [{ type: 'text', text: `${INDEX_ANNOUNCEMENT_LEAD}\n${text}` }],
+          content: [{ type: 'text', text: messageText }],
           source: { kind: INJECTION_KIND, plugin: INJECTION_PLUGIN },
         }))
-        announcedAgents.add(agent)
+        announcedTexts.set(agent, messageText)
       } catch (error) {
         if (!announceFailedAgents.has(agent)) {
           announceFailedAgents.add(agent)

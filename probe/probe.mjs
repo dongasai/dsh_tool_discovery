@@ -1217,24 +1217,47 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   await delay(20)
   check(agent.injected.length === 1, 'agent/created 与索引兜底两个触发点不会重复投')
 
-  // ③ 恢复会话：会话历史里已经有同 kind 事件 → 不再投第二遍。
+  // ③ 恢复会话：会话历史里已经**同一份正文** → 不再投第二遍。
+  const sameCtx = boot()
+  const first = makeInjectAgent('s-inject-first')
+  await emit(sameCtx, 'agent/created', { agent: first })
+  await waitFor(() => first.injected.length > 0)
+  const firstMessage = first.injected[0]
   const resumedCtx = boot()
   const resumed = makeInjectAgent('s-inject-resume', {
-    events: [{ type: 'user/message', data: { source: { kind: 'plugin:tool-discovery' } } }],
+    events: [{ type: 'user/message', data: firstMessage }],
   })
   await emit(resumedCtx, 'agent/created', { agent: resumed })
   indexTextOf(resumedCtx)(resumed)
   await delay(20)
-  check(resumed.injected.length === 0, '会话历史里已有同 kind 事件 → 恢复会话不再投第二遍')
+  check(resumed.injected.length === 0, '会话历史里已有同一份正文 → 恢复会话不再投第二遍')
 
-  // ④ 待投队列里已经有（上一轮投了还没被取走）同样按已投处理。
+  // ③b 历史里是旧版的一句话（升级前投的）→ 补一条带清单的新正文，不用新开会话。
+  const upgradedCtx = boot()
+  const upgraded = makeInjectAgent('s-inject-upgrade', {
+    events: [{
+      type: 'user/message',
+      data: {
+        source: { kind: 'plugin:tool-discovery', plugin: 'tool-discovery' },
+        content: [{ type: 'text', text: '已为本会话注入可发现工具索引：……（旧版正文）' }],
+      },
+    }],
+  })
+  await emit(upgradedCtx, 'agent/created', { agent: upgraded })
+  await waitFor(() => upgraded.injected.length > 0)
+  check(
+    String(upgraded.injected[0]?.content?.[0]?.text ?? '').includes('- web_search —'),
+    '历史里是旧版正文时补投带清单的新正文（插件升级后老会话也能看到清单）',
+  )
+
+  // ④ 待投队列里已经有同一份正文（上一轮投了还没被取走）同样按已投处理。
   const pendingCtx = boot()
   const pending = makeInjectAgent('s-inject-pending', {
-    inbox: { nextStep: [{ source: { kind: 'plugin:tool-discovery' } }] },
+    inbox: { nextStep: [firstMessage] },
   })
   await emit(pendingCtx, 'agent/created', { agent: pending })
   await delay(20)
-  check(pending.injected.length === 0, '待投队列里已有同 kind 消息 → 不重复投')
+  check(pending.injected.length === 0, '待投队列里已有同一份正文 → 不重复投')
 
   // ⑤ 关闭自动发现（插件整体退出）：索引段落都不生成，标记也不该投。
   const offCtx = makeCtx()

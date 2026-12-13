@@ -168,7 +168,7 @@ Host 半边（`index.js`）改完要重启 `dsh web`；浏览器半边（`client
 | --- | --- |
 | 视图过滤 | **步级准入**（`ToolsService.resolve` 收窄 `toolSet.view(agent)`）；老宿主（<= 0.2.1）退回 `system-prompt/assemble` 瀑布 |
 | 索引注入 | `ctx.systemPrompt.section()`，`order` 取 `TOOLS_SDK` 前 1 |
-| 上下文注入标记 | `agent.inject(createUserMessage(...))`，`source.kind = plugin:tool-discovery`，**正文就是现算的索引本身**（每个可发现工具一行，与 system prompt 段落逐字同源）；`agent/created` 时投（赶在第一步之前），工具晚注册时由首次产出索引兜底补投；去重读会话历史，恢复会话不重复投 |
+| 上下文注入标记 | `agent.inject(createUserMessage(...))`，`source.kind = plugin:tool-discovery`，**正文就是现算的索引本身**（每个可发现工具一行，与 system prompt 段落逐字同源）；`agent/created` 时投（赶在第一步之前），工具晚注册时由首次产出索引兜底补投；去重按**正文内容**：内容没变不重复投，变了（策略调整/插件升级）补一条新的 |
 | 执行拒绝 | `ctx.tools.guard()`，只拦屏蔽档（总开关关闭时 `tool_discovery` 与其余非默认可用工具都在这一档） |
 | 关闭自动发现 | 策略视图上的 `autoDiscover`（工作区覆盖全局）；关闭时 `bucketOf` **先于屏蔽名单**判定：除入口工具外一律 `default`（直通），`buildIndex` 直接返回空串且不枚举工具表 |
 | 工具表 | `ctx.tools.schemas(agent)` |
@@ -234,7 +234,7 @@ tools.resolve({ agent, ... })  →  systemPrompt.assemble({ ..., toolSet })
 ## 探针
 
 ```bash
-node probe/probe.mjs      # Host 半边：208 项断言
+node probe/probe.mjs      # Host 半边：209 项断言
 node probe/client.mjs     # 浏览器半边：132 项断言（UI 文案 / 角标 / 悬停 / 入口工具两档 / 分组状态提示 / 分组来源提示 / 顶部折叠按钮）
 node probe/universe.mjs   # 供应商分组模拟
 ```
