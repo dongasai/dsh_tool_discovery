@@ -105,15 +105,13 @@ const INJECTION_PLUGIN = 'tool-discovery'
 const INJECTION_KIND = `plugin:${INJECTION_PLUGIN}`
 
 /**
- * 注入标记的正文：只说「索引在哪、怎么用」。
+ * 注入标记的导语：正文是**现算出来的索引本身**（含工具名与一句话说明），
+ * 所以这条消息在 GUI 里点开就能看到到底哪些工具可发现，而不是只有一句「已注入」。
  *
- * **不写可发现工具个数**：`agent/created` 那一刻插件可能还没注册完，写死一个数字会在
- * 整个会话里错着；索引段落自己会报「还有 N 个未列出」，不差这一句。
+ * 不写死「N 个」这类数字：`agent/created` 那一刻插件可能还没注册完，数字会错着；
+ * 索引自己的尾行会报「还有 N 个未列出」。
  */
-const INDEX_ANNOUNCEMENT = [
-  '已为本会话注入可发现工具索引：未默认加载的工具在 system prompt 的 <available-tools-index> 段落里每行一条。',
-  '需要时先调 tool_discovery（query 或 name）确认，再带 activate:true 调一次，工具就会出现在本会话的声明里。',
-].join('')
+const INDEX_ANNOUNCEMENT_LEAD = '本会话的可发现工具索引（与 system prompt 的 <available-tools-index> 段落同源，按当前策略生成）：'
 
 /** 激活集合的 session projection 键。 */
 const ACTIVATION_KEY = 'tool-discovery:activation'
@@ -359,11 +357,11 @@ export function apply(ctx, config = {}) {
   }), 'tool-discovery: index section')
 
   /**
-   * 现算一条 agent 的可发现工具索引文本。
+   * 现算一条 agent 的可发现工具索引文本（只读策略与注册表，不注入、无副作用）。
    * @param agent - 当前组装的 agent，可为空。
    * @returns 索引段落文本；没有可发现工具时为空串（段落自动消失）。
    */
-  function buildIndex(agent) {
+  function computeIndexText(agent) {
     if (agent === undefined || agent === null) return ''
     const policy = policyFor(agent)
     // 总开关关掉：整套按需发现停用，提示词里一个字都不加（不是「列得更少」，是彻底不处理）。
@@ -385,13 +383,6 @@ export function apply(ctx, config = {}) {
     // 再列一遍只会让模型看到一堆「有名字但拿不到」的条目。
     if (policy.bucketOf(TOOL_DISCOVERY) === 'blocked') return ''
     rows.sort((a, b) => a.name.localeCompare(b.name))
-    // 索引确有内容：兜底补一条 GUI 可见的「上下文注入」标记（agent/created 那一刻
-    // 工具可能还没注册齐，当时算出来是 0 个，就等这里补）。
-    try {
-      announceIndex(agent)
-    } catch {
-      /* 可见性标记失败不影响索引本身 */
-    }
 
     const header = [
       '<available-tools-index>',
@@ -411,6 +402,26 @@ export function apply(ctx, config = {}) {
       ? [`（还有 ${chosen.omitted} 个未列出，用 tool_discovery 按关键词检索。）`, footer]
       : [footer]
     return [header, ...chosen.lines, ...tail].join('\n')
+  }
+
+  /**
+   * 索引段落入口：现算正文，非空时顺带补投 GUI 可见的「上下文注入」标记。
+   *
+   * 兜底触发点：`agent/created` 那一刻工具可能还没注册齐（算出空索引），
+   * 等第一次真正产出非空索引时由这里补。
+   *
+   * @param agent - 当前组装的 agent。
+   * @returns {string} 索引段落文本；没有可发现工具时为空串。
+   */
+  function buildIndex(agent) {
+    const text = computeIndexText(agent)
+    if (text === '') return ''
+    try {
+      announceIndex(agent, text)
+    } catch {
+      /* 可见性标记失败不影响索引本身 */
+    }
+    return text
   }
 
   // ---------------------------------------------------------------- 步级准入闸
@@ -611,41 +622,21 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * 计算当前 agent 的可发现工具数（与 buildIndex 同一套判定），仅用于可见性标记。
-   * @param agent
-   * @returns {number}
-   */
-  function countDiscoverableTools(agent) {
-    if (agent === undefined || agent === null) return 0
-    const policy = policyFor(agent)
-    if (policy.autoDiscover === false) return 0
-    if (policy.bucketOf(TOOL_DISCOVERY) === 'blocked') return 0
-    let schemas
-    try {
-      schemas = ctx.tools.schemas(agent)
-    } catch {
-      return 0
-    }
-    let n = 0
-    for (const schema of schemas) {
-      if (RESERVED.has(schema.name)) continue
-      if (policy.bucketOf(schema.name) === 'discoverable') n++
-    }
-    return n
-  }
-
-  /**
    * 投一条 GUI 可见的「上下文注入」标记（幂等 + 失败开放）。
    *
-   * 只在「本会话确实有可发现工具」时才投（`countDiscoverableTools` 与索引同一套判定），
-   * 投递成功后进 {@link announcedAgents}；失败只 warn 一次，下一步还能重试，
-   * 但不影响索引段落 / 准入闸这些真正管用的部分。
+   * 正文就是**现算的索引本身**：GUI 里点开能看到每个可发现工具的名字与一句话说明，
+   * 和 system prompt 段落里的那份同源——只报「已注入」等于让人再去别处找。
+   *
+   * 投递成功后进 {@link announcedAgents}；失败只 warn 一次、不占位，下一步还能重试，
+   * 且不影响索引段落 / 准入闸这些真正管用的部分。
    *
    * @param agent - 目标 agent。
+   * @param text - 索引正文（空串直接跳过，不把空索引说成已注入）。
    * @returns {void}
    */
-  function announceIndex(agent) {
+  function announceIndex(agent, text) {
     if (!agent || typeof agent.inject !== 'function') return
+    if (typeof text !== 'string' || text === '') return
     if (announcedAgents.has(agent) || announcingAgents.has(agent)) return
     // 构造器已经解析失败过：同一进程里不会再变，别每个 step 都白跑一趟。
     if (createUserMessageWarned) return
@@ -666,7 +657,7 @@ export function apply(ctx, config = {}) {
           return
         }
         agent.inject(createUserMessage({
-          content: [{ type: 'text', text: INDEX_ANNOUNCEMENT }],
+          content: [{ type: 'text', text: `${INDEX_ANNOUNCEMENT_LEAD}\n${text}` }],
           source: { kind: INJECTION_KIND, plugin: INJECTION_PLUGIN },
         }))
         announcedAgents.add(agent)
@@ -690,10 +681,11 @@ export function apply(ctx, config = {}) {
       /* 建闸失败不影响 agent 创建 */
     }
     // 赶在第一步之前把注入标记排进待投队列：宿主在第一步的 pre-step 就会取走，
-    // 用户发的第一条消息就能在 GUI 看到。工具此刻可能还没注册齐（算出 0 个），
-    // 那时交给 buildIndex 的兜底触发。
+    // 用户发的第一条消息就能在 GUI 看到完整的可发现工具清单。工具此刻可能还没
+    // 注册齐（算出空索引），那时交给 buildIndex 的兜底触发。
     try {
-      if (countDiscoverableTools(agent) > 0) announceIndex(agent)
+      const text = computeIndexText(agent)
+      if (text !== '') announceIndex(agent, text)
     } catch {
       /* 可见性标记失败不影响 agent 创建 */
     }

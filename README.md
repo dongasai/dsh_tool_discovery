@@ -168,7 +168,7 @@ Host 半边（`index.js`）改完要重启 `dsh web`；浏览器半边（`client
 | --- | --- |
 | 视图过滤 | **步级准入**（`ToolsService.resolve` 收窄 `toolSet.view(agent)`）；老宿主（<= 0.2.1）退回 `system-prompt/assemble` 瀑布 |
 | 索引注入 | `ctx.systemPrompt.section()`，`order` 取 `TOOLS_SDK` 前 1 |
-| 上下文注入标记 | `agent.inject(createUserMessage(...))`，`source.kind = plugin:tool-discovery`；`agent/created` 时投（赶在第一步之前），工具晚注册时由首次产出索引兜底补投；去重读会话历史，恢复会话不重复投 |
+| 上下文注入标记 | `agent.inject(createUserMessage(...))`，`source.kind = plugin:tool-discovery`，**正文就是现算的索引本身**（每个可发现工具一行，与 system prompt 段落逐字同源）；`agent/created` 时投（赶在第一步之前），工具晚注册时由首次产出索引兜底补投；去重读会话历史，恢复会话不重复投 |
 | 执行拒绝 | `ctx.tools.guard()`，只拦屏蔽档（总开关关闭时 `tool_discovery` 与其余非默认可用工具都在这一档） |
 | 关闭自动发现 | 策略视图上的 `autoDiscover`（工作区覆盖全局）；关闭时 `bucketOf` **先于屏蔽名单**判定：除入口工具外一律 `default`（直通），`buildIndex` 直接返回空串且不枚举工具表 |
 | 工具表 | `ctx.tools.schemas(agent)` |
@@ -228,13 +228,13 @@ tools.resolve({ agent, ... })  →  systemPrompt.assemble({ ..., toolSet })
 - **工作区面板只跟当前会话走**：不再有工作区下拉；目标工作区由会话 cwd 解析（`workspaceRegistry` 只做校验兜底）。没有会话上下文时面板只读且保存被拒。
 - **工作区面板的工具表按工作区收敛**：项目 MCP 是**会话作用域**挂载的（`@dongasai/dsh-project-mcp` 按会话 cwd 找 `.mcp.json`），所以 A 项目会话里的 `mcp__xxx__*` 不会出现在 B 工作区的面板里——那工具在 B 会话里本来就不存在，改档位只会写进一个永不生效的名单。全局面板（不带会话上下文）仍并所有活会话，这样 agent preset 挂在会话作用域上的工具也编辑得到。
 - **准入名单每步现算**：不做「只增不减」的历史兜底，面板把工具改成屏蔽后下一步即生效；已激活的靠 `activations` 记住，所以不会闪断。
-- **GUI 上要看得见**：索引正文在 system prompt 里，GUI 的「上下文注入」列表只列 `user/message` 事件，所以插件另外投一条 `plugin:tool-discovery` 的标记消息（正文只说索引在哪、怎么用，不复制索引）。这条消息由宿主的 `createUserMessage` 构造——本插件是 `link:` 安装时从模块路径解析不到 `@deepseek-ai/dsh-llm`，会改从宿主进程入口 / profile 依赖树解析；三条锚点全落空时只 warn 一次、不投标记（索引本身不受影响），**不会**手搓一个「同形状」对象。
+- **GUI 上要看得见**：索引正文在 system prompt 里，GUI 的「上下文注入」列表只列 `user/message` 事件，所以插件另外投一条 `plugin:tool-discovery` 的标记消息，**正文就是现算的索引本身**（点开就能看到每个可发现工具）。代价是同一份清单在模型上下文里出现两次（system prompt 段落每步现算、消息是会话快照）；保留段落是为了压缩/恢复后索引仍在，不建议为了省 token 去掉它。这条消息由宿主的 `createUserMessage` 构造——本插件是 `link:` 安装时从模块路径解析不到 `@deepseek-ai/dsh-llm`，会改从宿主进程入口 / profile 依赖树解析；三条锚点全落空时只 warn 一次、不投标记（索引本身不受影响），**不会**手搓一个「同形状」对象。
 - **改 Host 半边要重启 `dsh web`**：模块已被进程缓存，改 `index.js` / `cordis.patch.yml` 后刷新页面没用；只改 `client.js` 才是刷新页面即生效。
 
 ## 探针
 
 ```bash
-node probe/probe.mjs      # Host 半边：204 项断言
+node probe/probe.mjs      # Host 半边：208 项断言
 node probe/client.mjs     # 浏览器半边：132 项断言（UI 文案 / 角标 / 悬停 / 入口工具两档 / 分组状态提示 / 分组来源提示 / 顶部折叠按钮）
 node probe/universe.mjs   # 供应商分组模拟
 ```

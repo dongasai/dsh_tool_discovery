@@ -1200,10 +1200,12 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   check(msg?.source?.kind === 'plugin:tool-discovery', 'source.kind 是 plugin:tool-discovery（GUI 直接展示这个裸 kind）')
   check(msg?.source?.plugin === 'tool-discovery', 'source.plugin 用裸插件名，且常量存在（PACKAGE_NAME 未定义会 ReferenceError）')
   check(msg?.source?.form === undefined, '不声明 form：按不透明体渲染正文，不需要 instructions 的 changes 数组')
-  check(
-    typeof msg?.content?.[0]?.text === 'string' && msg.content[0].text.includes('<available-tools-index>'),
-    '正文点明索引在 system prompt 的哪个段落、怎么用',
-  )
+  const injectedText = typeof msg?.content?.[0]?.text === 'string' ? msg.content[0].text : ''
+  const sectionText = indexTextOf(ctx)(agent)
+  check(injectedText.includes('<available-tools-index>'), '标记正文带 <available-tools-index> 段落骨架')
+  check(injectedText.includes('- web_search —') && injectedText.includes('- mcp__mail__send —'), '标记正文列出每个可发现工具（名字 + 一句话说明），不是只说「已注入」')
+  check(!injectedText.includes('- read —'), '默认可用档的工具不出现在清单里（与索引同一套判定）')
+  check(injectedText.endsWith(sectionText), '标记正文与 system prompt 索引段落逐字同源（GUI 里看到的就是模型看到的那份）')
   check(
     String(msg?.id ?? '').startsWith('probe-host-'),
     '消息由宿主的 createUserMessage 构造（link 安装下走 argv[1] 那棵依赖树，不是手搓对象）',
@@ -1268,6 +1270,10 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   await waitFor(() => lateAgent.injected.length > 0)
   check(lateIndex.includes('web_search'), '晚注册的工具进了索引')
   check(lateAgent.injected.length === 1, '工具晚注册后由「首次产出非空索引」兜底补投一条')
+  check(
+    String(lateAgent.injected[0]?.content?.[0]?.text ?? '').includes('- web_search —'),
+    '兜底补投的那条也带着完整清单（不是空壳通知）',
+  )
 
   // ⑧ 投递抛错：不穿到宿主事件监听，也不占位死锁——下一步还能重试成功。
   const throwCtx = boot()

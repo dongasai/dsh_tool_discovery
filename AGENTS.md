@@ -23,6 +23,7 @@
 | 2026-12-07T22:30:00+08:00 | 发版 v0.3.1 | `package.json` 版本 `0.3.0` → `0.3.1`：v0.3.0 已推 tag 但**关闭态语义随即被推翻**（见上一行），npm 上也没有 0.3.0 的包（发布一直卡在账号 2FA），所以直接把修正后的语义作为 `0.3.1` 交付。内容只有这一件事：关闭自动发现 = 插件整体退出。附注 tag `v0.3.1` |
 | 2026-12-07T23:05:00+08:00 | 修「tool_discovery 被归进内核组」 | **用户报告**：面板里 `tool_discovery` 分组显示成「内核」，用户指出「这是本插件的工具，跟内核有什么关系」。**根因**：`VENDOR_RULES`（约定表）里没有它的名字，它只能落到第 4 层 `CORE_TOOLS` 兜底，而那一层的语义是「宿主内核工具」——本插件的入口工具混进去属分类错误；`universe.mjs` 直接复现（内核组 25 项里含 `tool_discovery`）。**修法**：① `VENDOR_RULES` 新增一行 `{ vendor: 'tool-discovery', label: '工具发现', names: ['tool_discovery'] }`，约定表（第 2 层）优先于兜底，拦截路径捕到 `@dongasai/dsh-tool-discovery` 经 `prettifyName` 归一后同样是 `tool-discovery`，三条路径收敛到同一 id；② 从 `CORE_TOOLS` 摘掉它并留注释说明为什么不能放回来；③ `client.js` 的 `VENDOR_ORDER` 同步插入（排在 `core` 之后）。**回归防线**：`probe.mjs` 182 → **185** 项（用例段 10 新增三条：id 是 `tool-discovery`、label 是「工具发现」、id 不等于 `core`）；`client.mjs` 126 → **132** 项（fixture 把 `tool_discovery` 挪到自己的供应商、内核组补一个 `bash` 保住「两项」语义、行数 4→5、组数 3→4，新增「tool_discovery 归工具发现组」「内核组仍存在」两条）。**四条变异验证全部被抓住**：删约定表那行（掉「其他」）／塞回 `CORE_TOOLS`（回「内核」）／客户端 fixture 仍报 `core`（组数断言炸） |
 | 2026-12-13T21:20:00+08:00 | 修「上下文注入标记始终不出现」 | **用户报告**：新会话里 GUI 仍只有索引段、没有 `上下文注入plugin:tool-discovery`。**根因（运行日志实证）**：`source` 里引用了未定义常量 `PACKAGE_NAME`，`ReferenceError` 被 `catch` 吞掉 → 每次都在 `agent.inject` 之前失败；同时「投递占位即消费」（先 `add` 再 await）让失败永久不再重试，临时调试日志还硬编码了绝对路径。**修法（整段重写）**：① 常量改为 `INJECTION_PLUGIN = 'tool-discovery'` + `INJECTION_KIND = plugin:<它>`，与 GUI 展示的裸 kind、cordis 插件 id 三者对齐；② `createUserMessage` 解析改三锚点（模块自身 → `process.argv[1]` 宿主依赖树 → `$DSH_HOME/profiles/node_modules`），**全部失败返回 null 并 warn 一次，不投**——删掉「手搓同形状对象」的兜底（消息不变量归宿主，搓出来不如不做）；③ 触发点收敛成 `agent/created`（赶在第一步之前入队，与 OpenViking 启动画像同款）+ `buildIndex` 首次产出非空索引兜底（创建时工具没注册齐的情况），共用一个幂等入口；④ 去重改读**会话历史**（`session.ownEvents()` 里 `user/message.source.kind`）与待投队列，恢复会话 / 重启不再重复投；⑤ 失败只 warn 一次、**不占位**，下一步可重试；⑥ 删掉全部临时调试日志。**回归防线**：`probe.mjs` 185 → **204** 项（新增用例段 19，共 19 项），并造了一棵假宿主依赖树（`process.argv[1]` 指进去、构造器打 `probe-host-` 前缀）让解析链真的跑一遍、用子进程钉住「解析失败只 warn 一次且不投」；五条变异验证全部被抓住（恢复 `PACKAGE_NAME` / 去掉 `agent/created` 触发 / 失败即占位 / 去掉历史去重 / kind 写错） |
+| 2026-12-13T22:20:00+08:00 | 注入正文改为「索引本体」 | **用户反馈**：第一条标记只有一句「已为本会话注入可发现工具索引…」，`可被发现的工具也没有`——GUI 里点开看不到到底哪些工具可发现。**修法**：① `buildIndex` 拆成 `computeIndexText`（纯计算）+ `buildIndex`（算完顺带补投标记）；② `announceIndex(agent, text)` 的正文改成 `导语 + 索引原文`，与 system prompt 段落**逐字同源**；③ `agent/created` 用现算索引判断（空索引不投）；④ 删掉不再需要的 `countDiscoverableTools`。**有意接受**「同一份清单出现两次」：段落每步现算、抗压缩，消息是 GUI 可见的会话快照；为省 token 去掉段落会让压缩后模型看不见索引。**回归防线**：`probe.mjs` 204 → **208** 项（断言正文含每个可发现工具名、不含默认档工具、与段落逐字同源；兜底补投的那条也带完整清单）；变异验证：正文退回一句话 → 断言炸。
 
 ---
 
@@ -294,12 +295,17 @@ GUI 的「上下文注入」列表**只列 `user/message` 事件**，而索引�
 | 环节 | 做法 |
 | --- | --- |
 | 消息构造 | 宿主的 `createUserMessage`，`source = { kind: 'plugin:tool-discovery', plugin: 'tool-discovery' }`；GUI 直接展示裸 `kind` |
+| 消息正文 | **现算的索引本身**（`computeIndexText` 的产物，`<available-tools-index>` 骨架 + 每个可发现工具一行），前面加一句同源导语。只发「已注入」等于让人再去别处找（2026-12-13 用户第二次反馈） |
 | 解析宿主构造器 | 本插件常是 `link:` 安装，模块路径下没有宿主依赖树：① `import('@deepseek-ai/dsh-llm')` → ② `createRequire(process.argv[1])` 那棵宿主依赖树 → ③ `$DSH_HOME/profiles/node_modules`。**全失败只 warn 一次、不投**，不手搓「同形状」消息 |
-| 触发点 1 | `agent/created`：赶在第一步之前入队（与 OpenViking 启动画像同款时机），首条消息就能看到 |
+| 触发点 1 | `agent/created`：赶在第一步之前入队（与 OpenViking 启动画像同款时机），首条消息就能看到完整清单 |
 | 触发点 2 | `buildIndex` 首次产出非空索引：创建那一刻工具还没注册齐（算出 0 个）时补投 |
 | 去重 | 进程内 `WeakSet` 快路径 + **会话历史**（`session.ownEvents()` 里 `user/message.source.kind`）+ 待投队列（`inbox.nextTurn/nextStep`）→ 恢复会话 / 重启不重复投 |
-| 跳过条件 | 关闭自动发现、`tool_discovery` 被屏蔽、当前没有可发现工具、agent 没有 `inject` |
+| 跳过条件 | 关闭自动发现、`tool_discovery` 被屏蔽、当前索引为空（没有可发现工具）、agent 没有 `inject` |
 | 失败处理 | 投递异常只 warn 一次、**不占位**，下一步可重试；`announcingAgents` 防并发重复 |
+
+> **代价（有意接受）**：同一份清单在模型上下文里出现两次——system prompt 段落（每步现算，压缩/恢复后仍在）
+> 与会话里的这条消息（GUI 可见的会话快照）。去掉段落能省 token，但压缩后索引会随消息一起被摘要掉，
+> 模型就再也发现不了工具；两条都在时「看得见」与「不丢」才同时成立。
 
 > **硬约束**：`source.kind` 必须与 cordis 插件 id 一致（`plugin:tool-discovery`）——GUI 拿
 > `kind` 当展示名，写成包名或不存在的常量（历史上写成未定义的 `PACKAGE_NAME`）要么显示错、
@@ -385,7 +391,7 @@ ln -s <本仓绝对路径> node_modules/@dongasai/dsh-tool-discovery
 ## 测试策略
 
 ```bash
-node probe/probe.mjs      # 204 项断言，全绿才可交付
+node probe/probe.mjs      # 208 项断言，全绿才可交付
 node probe/client.mjs     # 132 项断言：浏览器半边 UI 行为（文案/角标/悬停/入口工具两档/分组状态提示/分组来源提示/顶部折叠按钮/关闭自动发现开关）+ 悬停底色可见性
 node probe/universe.mjs   # 真实工具全集分组模拟，打卡「其他」残留
 ```
@@ -486,9 +492,9 @@ schema（`filter` 直接剔除、`defer` 打标记），所以**不能与 activa
 
 ## 相关文件清单
 
-- `index.js` — Host 半边（1850 行；策略视图收敛为 `makePolicyView`，含「关闭自动发现」总开关与「上下文注入」标记）
+- `index.js` — Host 半边（1848 行；策略视图收敛为 `makePolicyView`，含「关闭自动发现」总开关与「上下文注入」标记）
 - `client.js` — 浏览器半边（844 行；含「关闭自动发现」开关）
-- `probe/probe.mjs` — 主探针（1414 行，204 项断言，19 个用例段）
+- `probe/probe.mjs` — 主探针（1420 行，208 项断言，19 个用例段）
 - `probe/client.mjs` — 浏览器半边探针（React 桩，688 行 / 132 项断言）
 - `probe/universe.mjs` — 真实工具全集分组模拟（86 行）
 - `probe/universe-tools.json` — 工具名快照（109 个名字）
