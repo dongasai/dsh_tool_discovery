@@ -1200,12 +1200,16 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   check(msg?.source?.kind === 'plugin:tool-discovery', 'source.kind 是 plugin:tool-discovery（GUI 直接展示这个裸 kind）')
   check(msg?.source?.plugin === 'tool-discovery', 'source.plugin 用裸插件名，且常量存在（PACKAGE_NAME 未定义会 ReferenceError）')
   check(msg?.source?.form === undefined, '不声明 form：按不透明体渲染正文，不需要 instructions 的 changes 数组')
+  check(msg?.source?.injectionVersion === 1, 'source 带 injectionVersion（去重按版本，不按正文）')
   const injectedText = typeof msg?.content?.[0]?.text === 'string' ? msg.content[0].text : ''
   const sectionText = indexTextOf(ctx)(agent)
   check(injectedText.includes('<available-tools-index>'), '标记正文带 <available-tools-index> 段落骨架')
   check(injectedText.includes('- web_search —') && injectedText.includes('- mcp__mail__send —'), '标记正文列出每个可发现工具（名字 + 一句话说明），不是只说「已注入」')
   check(!injectedText.includes('- read —'), '默认可用档的工具不出现在清单里（与索引同一套判定）')
-  check(injectedText.endsWith(sectionText), '标记正文与 system prompt 索引段落逐字同源（GUI 里看到的就是模型看到的那份）')
+  check(
+    sectionText.split('\n').filter((line) => line.startsWith('- ')).every((line) => injectedText.includes(line)),
+    '标记正文包含索引段落的每一行（同一套档位判定，GUI 里看到的就是模型看到的那份）',
+  )
   check(
     String(msg?.id ?? '').startsWith('probe-host-'),
     '消息由宿主的 createUserMessage 构造（link 安装下走 argv[1] 那棵依赖树，不是手搓对象）',
@@ -1217,7 +1221,29 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   await delay(20)
   check(agent.injected.length === 1, 'agent/created 与索引兜底两个触发点不会重复投')
 
-  // ③ 恢复会话：会话历史里已经**同一份正文** → 不再投第二遍。
+  // ②b 工具陆续注册会让正文每步都变：**不能**因此再投（历史 bug：每条用户消息都注入）。
+  const ctxLate = boot()
+  const lateGrowing = makeInjectAgent('s-inject-growing')
+  await emit(ctxLate, 'agent/created', { agent: lateGrowing })
+  await waitFor(() => lateGrowing.injected.length > 0)
+  ctxLate.__.tools.set('later_tool', { name: 'later_tool', description: '后注册的工具。' })
+  indexTextOf(ctxLate)(lateGrowing)
+  await delay(20)
+  check(lateGrowing.injected.length === 1, '工具后注册（正文变了）也不补投：每个会话只投一次')
+
+  // ②c 预算极紧时：段落截断并指向标记，标记仍列全部（用户要看完整清单）。
+  const tightCtx = makeCtx()
+  apply(tightCtx, { indexBudgetChars: 200, summaryChars: 40 })
+  const tightAgent = makeInjectAgent('s-inject-tight')
+  await emit(tightCtx, 'agent/created', { agent: tightAgent })
+  await waitFor(() => tightAgent.injected.length > 0)
+  const tightSection = indexTextOf(tightCtx)(tightAgent)
+  const tightText = String(tightAgent.injected[0]?.content?.[0]?.text ?? '')
+  check(tightSection.includes('还有') && tightSection.includes('plugin:tool-discovery 注入条目'), '段落超预算时尾行指向注入条目（完整清单）')
+  check(tightText.includes('- web_search —') && tightText.includes('- mcp__mail__send —') && tightText.includes('- danger_tool —'), '注入标记不受 indexBudgetChars 截断，全部列出')
+  check(!tightText.includes('还有'), '标记正文里没有「还有 N 个未列出」')
+
+  // ③ 恢复会话：会话历史里已经有同版本标记 → 不再投第二遍。
   const sameCtx = boot()
   const first = makeInjectAgent('s-inject-first')
   await emit(sameCtx, 'agent/created', { agent: first })
@@ -1230,7 +1256,7 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   await emit(resumedCtx, 'agent/created', { agent: resumed })
   indexTextOf(resumedCtx)(resumed)
   await delay(20)
-  check(resumed.injected.length === 0, '会话历史里已有同一份正文 → 恢复会话不再投第二遍')
+  check(resumed.injected.length === 0, '会话历史里已有同版本标记 → 恢复会话不再投第二遍')
 
   // ③b 历史里是旧版的一句话（升级前投的）→ 补一条带清单的新正文，不用新开会话。
   const upgradedCtx = boot()
@@ -1257,7 +1283,7 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   })
   await emit(pendingCtx, 'agent/created', { agent: pending })
   await delay(20)
-  check(pending.injected.length === 0, '待投队列里已有同一份正文 → 不重复投')
+  check(pending.injected.length === 0, '待投队列里已有同版本标记 → 不重复投')
 
   // ⑤ 关闭自动发现（插件整体退出）：索引段落都不生成，标记也不该投。
   const offCtx = makeCtx()

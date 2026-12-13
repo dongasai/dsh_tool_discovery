@@ -105,13 +105,25 @@ const INJECTION_PLUGIN = 'tool-discovery'
 const INJECTION_KIND = `plugin:${INJECTION_PLUGIN}`
 
 /**
- * 注入标记的导语：正文是**现算出来的索引本身**（含工具名与一句话说明），
+ * 注入标记的**格式版本**：每条标记的 `source.injectionVersion` 记它。
+ *
+ * 去重按这个版本号，不按正文——工具是**陆续注册**的（MCP / 插件 apply 先后不定），
+ * 现算正文每步都可能变（多一个工具多一行）。按正文比对会在会话开头连投好几条，
+ * 用户看到的就是「每条用户消息都注入一次」。
+ *
+ * 只有「标记格式本身变了」才 +1：老会话的历史标记版本低，升级后补投一条新格式，
+ * 之后稳定。新增字段/改正文结构时记得一起改这里。
+ */
+const INJECTION_VERSION = 1
+
+/**
+ * 注入标记的导语：正文是**完整清单**（全部可发现工具，不受 `indexBudgetChars` 约束），
  * 所以这条消息在 GUI 里点开就能看到到底哪些工具可发现，而不是只有一句「已注入」。
  *
- * 不写死「N 个」这类数字：`agent/created` 那一刻插件可能还没注册完，数字会错着；
- * 索引自己的尾行会报「还有 N 个未列出」。
+ * 不写「N 个」这类会过期的数字：工具陆续注册，数量只在生成那一刻准确；
+ * 正文里的每一行才是判断依据。
  */
-const INDEX_ANNOUNCEMENT_LEAD = '本会话的可发现工具索引（与 system prompt 的 <available-tools-index> 段落同源，按当前策略生成）：'
+const INDEX_ANNOUNCEMENT_LEAD = '本会话的可发现工具索引（完整清单；system prompt 的同源段落受 indexBudgetChars 截断，以这里为准）：'
 
 /** 激活集合的 session projection 键。 */
 const ACTIVATION_KEY = 'tool-discovery:activation'
@@ -358,10 +370,16 @@ export function apply(ctx, config = {}) {
 
   /**
    * 现算一条 agent 的可发现工具索引文本（只读策略与注册表，不注入、无副作用）。
+   *
+   * 两种口径共用一个生成器，保证「段落」与「注入标记」永远同一套判定：
+   * - 默认：受 `indexBudgetChars` 约束，超了先截摘要再截行，最后只报数量（system prompt 用）；
+   * - `full: true`：**全部列出**，不截断（GUI 可见的注入标记用——用户要看的就是完整清单）。
+   *
    * @param agent - 当前组装的 agent，可为空。
+   * @param {{ full?: boolean }} [options] - `full` 为真时不受预算截断。
    * @returns 索引段落文本；没有可发现工具时为空串（段落自动消失）。
    */
-  function computeIndexText(agent) {
+  function computeIndexText(agent, options = {}) {
     if (agent === undefined || agent === null) return ''
     const policy = policyFor(agent)
     // 总开关关掉：整套按需发现停用，提示词里一个字都不加（不是「列得更少」，是彻底不处理）。
@@ -390,6 +408,10 @@ export function apply(ctx, config = {}) {
       '确认后带 activate:true 再调一次，工具就会出现在你的声明里。',
     ].join('\n')
     const footer = '</available-tools-index>'
+    // 完整清单：每一行都列出，不截摘要、不截行（注入标记用）。
+    if (options.full === true) {
+      return [header, ...rows.map((row) => formatRow(row)), footer].join('\n')
+    }
     const budget = policy.budgetChars
     const packed = packRows(rows, budget - header.length - footer.length, true)
     // 预算紧到连一条带摘要的行都放不下时，退成「只有名字」的行；再放不下就只报数量。
@@ -399,7 +421,7 @@ export function apply(ctx, config = {}) {
       return [header, `（本工作区可发现工具 ${rows.length} 个，索引预算 ${budget} 字符列不下；用 tool_discovery 按关键词检索。）`, footer].join('\n')
     }
     const tail = chosen.omitted > 0
-      ? [`（还有 ${chosen.omitted} 个未列出，用 tool_discovery 按关键词检索。）`, footer]
+      ? [`（还有 ${chosen.omitted} 个未列出；完整清单见本会话的 plugin:tool-discovery 注入条目，或直接调 tool_discovery 检索。）`, footer]
       : [footer]
     return [header, ...chosen.lines, ...tail].join('\n')
   }
@@ -417,11 +439,26 @@ export function apply(ctx, config = {}) {
     const text = computeIndexText(agent)
     if (text === '') return ''
     try {
-      announceIndex(agent, text)
+      offerIndexAnnouncement(agent)
     } catch {
       /* 可见性标记失败不影响索引本身 */
     }
     return text
+  }
+
+  /**
+   * 现算**完整清单**并尝试投一条 GUI 可见的「上下文注入」标记。
+   *
+   * 标记与段落同源（同一套档位判定），但不受索引预算截断：用户点开要看到全部工具，
+   * 而不是「还有 N 个未列出」。
+   *
+   * @param agent - 目标 agent。
+   * @returns {void}
+   */
+  function offerIndexAnnouncement(agent) {
+    const full = computeIndexText(agent, { full: true })
+    if (full === '') return
+    announceIndex(agent, full)
   }
 
   // ---------------------------------------------------------------- 步级准入闸
@@ -519,8 +556,8 @@ export function apply(ctx, config = {}) {
    * 恢复会话 / 重启宿主后不会再投第二遍。
    */
 
-  /** 进程内快路径：agent → 已经投递成功的正文（正文没变就不再投）。 */
-  const announcedTexts = new WeakMap()
+  /** 进程内快路径：agent → 已经投递成功的标记版本（已达到当前版本就不再投）。 */
+  const announcedVersions = new WeakMap()
 
   /** 正在投递中的 agent：同一轮多次组装并发时只投一条。 */
   const announcingAgents = new WeakSet()
@@ -598,18 +635,23 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * 会话历史与待投队列里已有的索引标记正文（最后一条为准）。
+   * 会话历史与待投队列里已有的标记版本（取最高）。
    *
    * `session.ownEvents()` 与 OpenViking 同款：只算本会话自己的事件，不含 seed/继承前缀；
    * 老宿主没有这个 API 时退回 `session.events` 并跳过 `header.seedLength`。
    *
-   * 返回正文而不是布尔值：索引内容变了（策略改动、插件升级）时可以补一条新的，
-   * 内容没变则一条都不补——恢复会话不会因为「历史上有一条」就永远不再更新。
+   * 只看 `source.injectionVersion`，**不看正文**：工具陆续注册会让正文每步都变，
+   * 按正文比会连投多条（2026-12-13 用户报「每条用户消息都注入」的根因）。
+   * 没有该字段的老标记算版本 0——升级后会补投一次新格式，然后稳定。
    *
    * @param agent - 目标 agent。
-   * @returns {string | null} 已投正文；没有标记时 null。
+   * @returns {number} 已投的最高版本；没有标记时 0。
    */
-  function existingIndexAnnouncement(agent) {
+  function injectedVersionOf(agent) {
+    const versionOf = (message) => {
+      const version = message?.source?.injectionVersion
+      return Number.isInteger(version) && version > 0 ? version : 0
+    }
     const session = agent?.session
     let events = []
     try {
@@ -619,57 +661,46 @@ export function apply(ctx, config = {}) {
     } catch {
       events = []
     }
-    let text = null
+    let version = 0
     for (const event of events) {
       if (event?.type !== 'user/message' || !isIndexAnnouncement(event.data)) continue
-      text = announcementTextOf(event.data) ?? text
+      version = Math.max(version, versionOf(event.data))
     }
     const inbox = agent?.inbox
     for (const list of [inbox?.nextTurn, inbox?.nextStep]) {
       for (const message of list ?? []) {
-        if (!isIndexAnnouncement(message)) continue
-        text = announcementTextOf(message) ?? text
+        if (isIndexAnnouncement(message)) version = Math.max(version, versionOf(message))
       }
     }
-    return text
-  }
-
-  /**
-   * 一条标记消息的正文文本。
-   * @param message - 消息对象。
-   * @returns {string | null} 第一段文本；不是文本消息时 null。
-   */
-  function announcementTextOf(message) {
-    const block = (message?.content ?? [])[0]
-    return block?.type === 'text' && typeof block.text === 'string' ? block.text : null
+    return version
   }
 
   /**
    * 投一条 GUI 可见的「上下文注入」标记（幂等 + 失败开放）。
    *
-   * 正文就是**现算的索引本身**：GUI 里点开能看到每个可发现工具的名字与一句话说明，
-   * 和 system prompt 段落里的那份同源——只报「已注入」等于让人再去别处找。
+   * 正文是**完整清单**（{@link offerIndexAnnouncement} 传入）：GUI 里点开能看到每个
+   * 可发现工具的名字与一句话说明——只报「已注入」等于让人再去别处找。
    *
-   * 投递成功后把正文记进 {@link announcedTexts}（正文没变就不再投，变了——策略调整或插件升级——补一条新的）；
-   * 失败只 warn 一次、不占位，下一步还能重试，
-   * 且不影响索引段落 / 准入闸这些真正管用的部分。
+   * **每个会话只投一次**（按 {@link INJECTION_VERSION} 去重）：工具陆续注册会让正文每步
+   * 都变，绝不按内容补投，否则就是「每条用户消息都注入」。升级标记格式时才补一条。
+   *
+   * 失败只 warn 一次、不占位，下一步还能重试，且不影响索引段落 / 准入闸。
    *
    * @param agent - 目标 agent。
-   * @param text - 索引正文（空串直接跳过，不把空索引说成已注入）。
+   * @param text - 完整清单正文（空串直接跳过，不把空索引说成已注入）。
    * @returns {void}
    */
   function announceIndex(agent, text) {
     if (!agent || typeof agent.inject !== 'function') return
     if (typeof text !== 'string' || text === '') return
     if (announcingAgents.has(agent)) return
-    const messageText = `${INDEX_ANNOUNCEMENT_LEAD}\n${text}`
-    // 快路径：本进程刚投过同一份正文，连会话历史都不用翻（每一步组装都会走到这里）。
-    if (announcedTexts.get(agent) === messageText) return
+    // 快路径：本进程已确认投过当前版本，连会话历史都不用翻（每一步组装都会走到这里）。
+    if ((announcedVersions.get(agent) ?? 0) >= INJECTION_VERSION) return
     // 构造器已经解析失败过：同一进程里不会再变，别每个 step 都白跑一趟。
     if (createUserMessageWarned) return
-    if (existingIndexAnnouncement(agent) === messageText) {
-      // 恢复会话 / 重启后正文没变：记进快路径，之后不再翻历史。
-      announcedTexts.set(agent, messageText)
+    if (injectedVersionOf(agent) >= INJECTION_VERSION) {
+      // 恢复会话 / 重启后已有同版本标记：记进快路径，之后不再翻历史。
+      announcedVersions.set(agent, INJECTION_VERSION)
       return
     }
     announcingAgents.add(agent)
@@ -684,10 +715,10 @@ export function apply(ctx, config = {}) {
           return
         }
         agent.inject(createUserMessage({
-          content: [{ type: 'text', text: messageText }],
-          source: { kind: INJECTION_KIND, plugin: INJECTION_PLUGIN },
+          content: [{ type: 'text', text: `${INDEX_ANNOUNCEMENT_LEAD}\n${text}` }],
+          source: { kind: INJECTION_KIND, plugin: INJECTION_PLUGIN, injectionVersion: INJECTION_VERSION },
         }))
-        announcedTexts.set(agent, messageText)
+        announcedVersions.set(agent, INJECTION_VERSION)
       } catch (error) {
         if (!announceFailedAgents.has(agent)) {
           announceFailedAgents.add(agent)
@@ -711,8 +742,7 @@ export function apply(ctx, config = {}) {
     // 用户发的第一条消息就能在 GUI 看到完整的可发现工具清单。工具此刻可能还没
     // 注册齐（算出空索引），那时交给 buildIndex 的兜底触发。
     try {
-      const text = computeIndexText(agent)
-      if (text !== '') announceIndex(agent, text)
+      offerIndexAnnouncement(agent)
     } catch {
       /* 可见性标记失败不影响 agent 创建 */
     }
@@ -1668,7 +1698,7 @@ function packRows(rows, budget, withSummary) {
   let used = 0
   let omitted = 0
   for (const row of rows) {
-    const line = withSummary ? `- ${row.name} — ${row.summary}` : `- ${row.name}`
+    const line = formatRow(row, withSummary)
     if (used + line.length + 1 > budget) {
       omitted += 1
       continue
@@ -1677,6 +1707,16 @@ function packRows(rows, budget, withSummary) {
     used += line.length + 1
   }
   return { lines, omitted }
+}
+
+/**
+ * 索引里的一行。
+ * @param {{ name: string, summary: string }} row - 工具名与一句话说明。
+ * @param {boolean} [withSummary] - 是否带说明（预算极紧时只列名字）。
+ * @returns {string} `- 名字 — 说明` 或 `- 名字`。
+ */
+function formatRow(row, withSummary = true) {
+  return withSummary ? `- ${row.name} — ${row.summary}` : `- ${row.name}`
 }
 
 /**
