@@ -56,6 +56,21 @@
     + '不再对任何工具做档位处理（所有已注册工具都完整进声明，含你此前屏蔽过的），'
     + '只有 tool_discovery 自己随之消失'
 
+  /**
+   * 「注入消耗」提示的 tooltip：讲清粗估口径，以及两段都在每轮请求里。
+   *
+   * 口径必须写明是粗估——不同模型分词器差异不小，面板给的是量级参考。
+   */
+  const INJECTION_COST_HINT = '粗估口径：中文约 1.5 字/token，英文与符号约 4 字符/token，仅作量级参考。'
+    + '「完整清单」是会话里的上下文注入标记（每个会话只投一次，但每轮都会随历史重发）；'
+    + '「提示词段落」每步现算、受 indexBudgetChars 截断。两者都计入每轮请求的固定开销。'
+
+  /** 字符数的人类可读写法。 */
+  const formatChars = (chars) => (chars < 1000 ? `${chars} 字` : `${(chars / 1000).toFixed(1)} KB`)
+
+  /** token 数的人类可读写法（带 ≈ 的粗估由调用方补）。 */
+  const formatTokens = (tokens) => (tokens < 1000 ? `${tokens}` : `${(tokens / 1000).toFixed(1)}k`)
+
   /** 关闭态下工具行右侧那枚说明：讲清「没被处理」而不是「被设成了某一档」。 */
   const AUTO_OFF_BADGE = '未参与'
   const AUTO_OFF_BADGE_HINT = '自动发现已关闭，本插件不再处理这个工具：它按宿主原本的方式'
@@ -150,6 +165,7 @@
           background: 'transparent', color: 'inherit',
         },
         note: { margin: '0', fontSize: '13px', lineHeight: 1.6, opacity: 0.7 },
+        cost: { margin: '2px 0 0', fontSize: '12px', lineHeight: 1.5, opacity: 0.7 },
         error: {
           margin: '0', padding: '8px 10px', borderRadius: '6px', fontSize: '13px', lineHeight: 1.6,
           border: '1px solid var(--dsw-alias-state-error-primary, rgba(220,80,80,.8))',
@@ -610,6 +626,19 @@
                 // 草稿存的是「开启」语义：当前是关的就写 true，当前开的写 false。
                 onClick: () => setAutoDraft(autoOff),
               }, autoOff ? '已关闭' : '已开启')),
+            // 注入消耗（粗估）：让用户一眼看到这套索引大概占多少上下文。
+            // 数据面没这个字段（老 Host）时不渲染，避免面板比 Host 新时报错。
+            data.injection === undefined
+              ? null
+              : h('p', { style: S.cost, title: INJECTION_COST_HINT },
+                data.injection.available === false
+                  ? '注入消耗：当前没有可发现工具，提示词里不注入索引。'
+                  : `注入消耗（粗估）：完整清单 ${formatChars(data.injection.full?.chars ?? 0)} · ≈${formatTokens(data.injection.full?.approxTokens ?? 0)} tokens；`
+                    + `提示词段落 ${formatChars(data.injection.section?.chars ?? 0)} · ≈${formatTokens(data.injection.section?.approxTokens ?? 0)} tokens`
+                    + (data.injection.truncated === true
+                      ? `（已按 indexBudgetChars 截断，段落只列 ${data.injection.section?.tools ?? 0}/${data.injection.full?.tools ?? data.injection.tools ?? 0} 个）`
+                      : '')
+                    + `；合计 ≈${formatTokens(data.injection.totalApproxTokens ?? 0)} tokens/轮`),
             autoOff
               ? h('p', { style: S.autoOff, role: 'status' },
                 '自动发现已关闭：本插件整体退出，等价于没装它——所有已注册工具都完整进声明'

@@ -19,6 +19,7 @@
 | 2026-12-13T21:20:00+08:00 | 新增用例段 19（上下文注入标记） | `probe.mjs` 185 → **204** 项（+19）：① 造一棵**假宿主依赖树**（`fake-host/node_modules/@deepseek-ai/dsh-llm`，构造器给 id 打 `probe-host-` 前缀）并把 `process.argv[1]` 指进去，让 `createRequire(argv[1])` 那条解析链真的跑一遍——断言最终消息确实来自宿主构造器；② 断言 `source.kind = plugin:tool-discovery` / `source.plugin = tool-discovery` / 不声明 `form` / 正文点明 `<available-tools-index>`（这四条一起钉死历史上「常量未定义 → ReferenceError 被吞 → 永不投」的 bug）；③ 幂等（两个触发点只投一条）；④ 恢复会话历史已有同 kind 不重复投；⑤ 待投队列已有同 kind 不重复投；⑥ 关闭自动发现不投；⑦ 入口工具被屏蔽不投；⑧ 创建时 0 个可发现工具先不投、工具晚注册后由索引兜底补投；⑨ `inject` 抛错不穿透且下一步可重试成功；⑩ 子进程（`spawnSync`，`DSH_HOME` 指向没有 profiles 的空目录）钉住「三条解析锚点全落空 → 不投、不崩、只 warn 一次」。五条变异验证全部被抓住（恢复 `PACKAGE_NAME` / 去掉 `agent/created` 触发 / 失败即占位 / 去掉历史去重 / kind 写错） |
 | 2026-12-13T22:20:00+08:00 | 用例段 19 补「正文是索引本体」 | `probe.mjs` 204 → **209** 项：新增「正文列出每个可发现工具（名字 + 一句话说明）」「默认可用档不出现在清单里」「与索引段落逐字同源」「兜底补投那条也带完整清单」「历史里是旧版一句话正文时补投带清单的新正文」五条，直接钉住「只发一句『已注入』」与「有旧标记就永远不再更新」两种退化。去重改成**按正文内容**（`WeakMap<agent, 正文>` + 历史/待投逐条比对），恢复会话用例的 fixture 也跟着带上真实正文。变异验证：正文换回一句话 → 断言炸；去重退回「有标记就跳过」→ 升级补投那条 waitFor 超时 |
 | 2026-12-13T23:20:00+08:00 | 用例段 19 改「每会话一次 + 完整清单」 | `probe.mjs` 209 → **214** 项：① 标记带 `source.injectionVersion`；② 工具后注册（正文变了）**不补投**——钉住「每条用户消息都注入」的历史 bug；③ 预算极紧（`indexBudgetChars: 200`）时段落被截断并指向注入条目，标记仍列出全部工具且没有「还有 N 个未列出」；④ 恢复会话按版本判定（旧版无版本号 → 补投一次）。三条变异验证全部被抓住（去掉版本去重 / 完整清单也吃预算 / 去掉尾行提示） |
+| 2026-12-13T23:40:00+08:00 | 新增「注入消耗」断言 | `probe.mjs` 214 → **224** 项（用例段 8）：数据面带 `injection`、两段字符与 token 都 > 0、`totalApproxTokens` = 两段之和、预算紧（200）时 `truncated` 且段落列出数 < 完整清单（完整清单 = 全部可发现工具）、关闭自动发现时 `available:false` 且字符为 0。`client.mjs` 132 → **142** 项：工作区/全局面板都渲染消耗行、含「（粗估）」「≈」「已按 indexBudgetChars 截断，段落只列 12/64 个」「合计 ≈3.4k tokens/轮」、tooltip 讲口径、老 Host 无字段不渲染、关闭态如实说「不注入索引」。三条变异验证全部被抓住（完整清单退化成段落 / 老 Host 硬渲染 / token 粗估恒 0） |
 
 ---
 
@@ -38,8 +39,8 @@
 ## 入口与启动
 
 ```bash
-node probe/probe.mjs      # Host 半边主探针，214 项断言，末尾打印 "probe: 214 项全部通过"
-node probe/client.mjs     # 浏览器半边探针，132 项断言，末尾打印 "client probe: 132 项全部通过"
+node probe/probe.mjs      # Host 半边主探针，224 项断言，末尾打印 "probe: 224 项全部通过"
+node probe/client.mjs     # 浏览器半边探针，142 项断言，末尾打印 "client probe: 142 项全部通过"
 node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他」残留
 ```
 
@@ -76,7 +77,7 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 | 5 | 工作区覆盖默认档 | 工作区 `default` 把工具提为默认 |
 | 6 | 全局文件覆盖插件配置 | `global.json` 的 `defaultTools`/`blockedTools` 生效、保留名不受屏蔽、guard 同步 |
 | 7 | 索引预算截断 | 预算不够给「还有 N 个未列出」、极小时退成「列不下」计数提示（不静默丢弃） |
-| 8 | 面板路由 | 两条路由注册、数据路由可用并带工作区列表、写入落盘内容正确、非法 scope 400 |
+| 8 | 面板路由 | 两条路由注册、数据路由可用并带工作区列表、**注入消耗粗估**（`injection` 两段字符/token、合计=两段之和、预算紧时段落截断而完整清单列出全部、关闭态为 0）、写入落盘内容正确、非法 scope 400 |
 | 9 | 无 agent 全局视图 | `workspacePath === null` |
 | 10 | 来源自动感知 | `tool-*`→内核、约定表优先、MCP 按服务器、未捕获→其他、`tool_discovery` 归本插件供应商「工具发现」（不混内核）、内核集合兜底、**先注册后挂钩**的 gitea/qb_/teams/web-search-free 防回归 |
 | 11 | 步级准入闸（0.2.2） | 放行默认档、挡可发现、只放默认+保留名（`length === 3`）、注册表不收窄、激活后下一步进声明、跨会话隔离 |
@@ -154,8 +155,8 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 
 ## 相关文件清单
 
-- `probe/probe.mjs` — Host 半边主探针（1469 行，214 项断言，19 个用例段）
-- `probe/client.mjs` — 浏览器半边探针（最小 React 桩，688 行 / 132 项断言）
+- `probe/probe.mjs` — Host 半边主探针（1492 行，224 项断言，19 个用例段）
+- `probe/client.mjs` — 浏览器半边探针（最小 React 桩，739 行 / 142 项断言）
 - `probe/universe.mjs` — 工具全集分组模拟（86 行）
 - `probe/universe-tools.json` — 工具名快照（109 项）
 - `probe/.tmp/` — 运行期临时产物（忽略，不提交）

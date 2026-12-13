@@ -369,39 +369,40 @@ export function apply(ctx, config = {}) {
   }), 'tool-discovery: index section')
 
   /**
-   * 现算一条 agent 的可发现工具索引文本（只读策略与注册表，不注入、无副作用）。
-   *
-   * 两种口径共用一个生成器，保证「段落」与「注入标记」永远同一套判定：
-   * - 默认：受 `indexBudgetChars` 约束，超了先截摘要再截行，最后只报数量（system prompt 用）；
-   * - `full: true`：**全部列出**，不截断（GUI 可见的注入标记用——用户要看的就是完整清单）。
-   *
-   * @param agent - 当前组装的 agent，可为空。
-   * @param {{ full?: boolean }} [options] - `full` 为真时不受预算截断。
-   * @returns 索引段落文本；没有可发现工具时为空串（段落自动消失）。
+   * 从工具表挑出「可发现」档的工具行（档位判定只有这一份）。
+   * @param policy - 策略视图。
+   * @param schemas - 工具 schema 表。
+   * @returns `[{ name, summary }]`，按名字升序。
    */
-  function computeIndexText(agent, options = {}) {
-    if (agent === undefined || agent === null) return ''
-    const policy = policyFor(agent)
-    // 总开关关掉：整套按需发现停用，提示词里一个字都不加（不是「列得更少」，是彻底不处理）。
-    if (policy.autoDiscover === false) return ''
-    let schemas
-    try {
-      schemas = ctx.tools.schemas(agent)
-    } catch {
-      return ''
-    }
+  function discoverableRows(policy, schemas) {
     const rows = []
     for (const schema of schemas) {
       if (RESERVED.has(schema.name)) continue
       if (policy.bucketOf(schema.name) !== 'discoverable') continue
       rows.push({ name: schema.name, summary: summarize(schema.description, policy.summaryChars) })
     }
+    rows.sort((a, b) => a.name.localeCompare(b.name))
+    return rows
+  }
+
+  /**
+   * 把可发现工具行渲染成索引文本（**段落与注入标记共用这一份**，保证同一套口径）。
+   *
+   * - 默认：受 `indexBudgetChars` 约束，超了先截摘要再截行，最后只报数量（system prompt 用）；
+   * - `full: true`：全部列出，不截断（GUI 可见的注入标记用）。
+   *
+   * @param rows - {@link discoverableRows} 的产物。
+   * @param policy - 策略视图。
+   * @param {{ full?: boolean }} [options] - `full` 为真时不受预算截断。
+   * @returns {string} 索引文本；不该注入时为空串。
+   */
+  function renderIndex(rows, policy, options = {}) {
+    // 总开关关掉：整套按需发现停用，提示词里一个字都不加（不是「列得更少」，是彻底不处理）。
+    if (policy.autoDiscover === false) return ''
     if (rows.length === 0) return ''
     // 入口被屏蔽时索引没有意义：这些工具只能靠 tool_discovery 激活，而它已经调不到了，
     // 再列一遍只会让模型看到一堆「有名字但拿不到」的条目。
     if (policy.bucketOf(TOOL_DISCOVERY) === 'blocked') return ''
-    rows.sort((a, b) => a.name.localeCompare(b.name))
-
     const header = [
       '<available-tools-index>',
       '下面这些工具没有默认加载，模型看不到它们的完整定义。需要时先调 tool_discovery（query 或 name），',
@@ -424,6 +425,25 @@ export function apply(ctx, config = {}) {
       ? [`（还有 ${chosen.omitted} 个未列出；完整清单见本会话的 plugin:tool-discovery 注入条目，或直接调 tool_discovery 检索。）`, footer]
       : [footer]
     return [header, ...chosen.lines, ...tail].join('\n')
+  }
+
+  /**
+   * 现算一条 agent 的可发现工具索引文本（只读策略与注册表，不注入、无副作用）。
+   * @param agent - 当前组装的 agent，可为空。
+   * @param {{ full?: boolean }} [options] - `full` 为真时不受预算截断。
+   * @returns {string} 索引文本；没有可发现工具时为空串（段落自动消失）。
+   */
+  function computeIndexText(agent, options = {}) {
+    if (agent === undefined || agent === null) return ''
+    const policy = policyFor(agent)
+    if (policy.autoDiscover === false) return ''
+    let schemas
+    try {
+      schemas = ctx.tools.schemas(agent)
+    } catch {
+      return ''
+    }
+    return renderIndex(discoverableRows(policy, schemas), policy, options)
   }
 
   /**
@@ -944,6 +964,38 @@ export function apply(ctx, config = {}) {
   }), `tool-discovery: POST ${ROUTE_PREFIX}/policy`)
 
   /**
+   * 估一条视图的注入消耗：提示词段落（受预算截断）+ 完整清单（会话里的标记消息）。
+   *
+   * @param policy - 该视图的策略。
+   * @param tools - 数据面工具表（含 `bucket` 与 `summary`）。
+   * @returns {{ available: boolean, tools: number, budgetChars: number, truncated: boolean,
+   *   section: { chars: number, approxTokens: number },
+   *   full: { chars: number, approxTokens: number },
+   *   totalApproxTokens: number }} 消耗描述。
+   */
+  function describeInjectionCost(policy, tools) {
+    const rows = tools
+      .filter((tool) => tool.bucket === 'discoverable' && !RESERVED.has(tool.name))
+      .map((tool) => ({ name: tool.name, summary: tool.summary }))
+    const sectionText = renderIndex(rows, policy, { full: false })
+    const fullText = renderIndex(rows, policy, { full: true })
+    const sectionTokens = estimateTokens(sectionText)
+    const fullTokens = estimateTokens(fullText)
+    /** 文本里实际列出的工具行数（`- name — summary`）。 */
+    const listedOf = (text) => text.split('\n').filter((line) => line.startsWith('- ')).length
+    return {
+      available: sectionText !== '' || fullText !== '',
+      tools: rows.length,
+      budgetChars: policy.budgetChars,
+      // 段落被截断了才需要提示「完整清单在会话里」。
+      truncated: sectionText.includes('个未列出') || sectionText.includes('列不下'),
+      section: { chars: sectionText.length, approxTokens: sectionTokens, tools: listedOf(sectionText) },
+      full: { chars: fullText.length, approxTokens: fullTokens, tools: listedOf(fullText) },
+      totalApproxTokens: sectionTokens + fullTokens,
+    }
+  }
+
+  /**
    * 面板读接口：给一段工具表（含档位）与两层策略原文，供两个面板渲染。
    * @param req - 传入请求。
    * @param res - 应答对象。
@@ -1048,6 +1100,10 @@ export function apply(ctx, config = {}) {
           discoverable: tools.filter((tool) => tool.bucket === 'discoverable').length,
           blocked: tools.filter((tool) => tool.bucket === 'blocked').length,
         },
+        // 注入消耗的粗估：面板据此提示「这套索引大概占多少上下文」。
+        // 两段都进每一轮请求——段落每步现算、完整清单在会话历史里被重发，
+        // 所以合计 ≈ 每轮固定开销。用面板同一份工具表算，保证与列表口径一致。
+        injection: describeInjectionCost(policy, tools),
         // 准入闸是否真的装上：宿主 < 0.2.2 没有 tools.resolve，只能靠老的
         // 瀑布过滤；面板据此提示「隐藏功能当前是降级态」。
         admission: { installed: admission.installed },
@@ -1707,6 +1763,27 @@ function packRows(rows, budget, withSummary) {
     used += line.length + 1
   }
   return { lines, omitted }
+}
+
+/**
+ * 粗略估算一段文本的 token 数（只用于面板上的消耗提示，不进任何判定）。
+ *
+ * 按中英混排的经验比例算：CJK 约 1.5 字/token，其余（英文、符号、数字）约 4 字符/token。
+ * 不同模型的分词器差异不小，所以面板上必须标「≈」——它是量级参考，不是计费依据。
+ *
+ * @param {string} text - 待估算文本。
+ * @returns {number} 估算 token 数（非负整数）。
+ */
+function estimateTokens(text) {
+  if (typeof text !== 'string' || text === '') return 0
+  let cjk = 0
+  let other = 0
+  for (const char of text) {
+    // 中日韩统一表意文字 + 全角标点：按「字」计；其余按字符算。
+    if (/[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]/.test(char)) cjk += 1
+    else other += 1
+  }
+  return Math.max(0, Math.ceil(cjk / 1.5 + other / 4))
 }
 
 /**

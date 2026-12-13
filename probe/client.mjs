@@ -109,6 +109,16 @@ function fixtureData() {
     global: { defaultTools: ['read'], blockedTools: [], indexBudgetChars: 4000, summaryChars: 80 },
     workspace: { default: ['mcp__mail__send'], blocked: ['web_search'], indexBudgetChars: null, summaryChars: null },
     counts: { total: 5, default: 3, discoverable: 0, blocked: 2 },
+    // 注入消耗（Host 数据面）：面板据此提示「这套索引大概占多少上下文」。
+    injection: {
+      available: true,
+      tools: 64,
+      budgetChars: 4000,
+      truncated: true,
+      section: { chars: 1200, approxTokens: 400, tools: 12 },
+      full: { chars: 9800, approxTokens: 3000, tools: 64 },
+      totalApproxTokens: 3400,
+    },
     admission: { installed: true },
     tools: [
       { name: 'read', bucket: 'default', origin: 'global', summary: '读文件', source: { id: 'core', kind: 'local', label: '内核' } },
@@ -382,6 +392,32 @@ async function renderPanel(panel, stub, props) {
   const counts = nodes.find((node) => typeof node.children?.[0] === 'string' && node.children[0].startsWith('共 '))
   check(counts?.children?.[0]?.includes('默认可用') === true, '计数栏用「默认可用」措辞')
 
+  // ---------------------------------------------------------------- 7c. 注入消耗提示
+  //
+  // 用户要求：工作区面板要给出「注入的大致消耗」提示——完整清单与提示词段落各占多少，
+  // 合计每轮多少。数字按 Host 给的粗估渲染，标明「（粗估）」与「≈」。
+  const cost = nodes.find((node) => typeof node.children?.[0] === 'string' && node.children[0].startsWith('注入消耗'))
+  const costText = cost?.children?.[0] ?? ''
+  check(cost !== undefined, '工作区面板给出注入消耗提示')
+  check(costText.includes('（粗估）') && costText.includes('≈'), '消耗提示标明是粗估')
+  check(costText.includes('完整清单 9.8 KB') && costText.includes('≈3.0k tokens'), '列出完整清单的字符与 token 粗估')
+  check(costText.includes('提示词段落 1.2 KB') && costText.includes('≈400 tokens'), '列出提示词段落的字符与 token 粗估')
+  check(costText.includes('已按 indexBudgetChars 截断，段落只列 12/64 个'), '段落被预算截断时说明只列了多少个')
+  check(costText.includes('合计 ≈3.4k tokens/轮'), '给出合计的每轮开销')
+  check(cost?.props?.title?.includes('仅作量级参考') === true, '消耗提示的 tooltip 讲清粗估口径')
+
+  // 老 Host 没有 injection 字段时不渲染这一行（面板比 Host 新也不能报错）。
+  const { workspacePanel: wpLegacy, stub: stubLegacy } = loadPanels()
+  globalThis.fetch = async () => {
+    const data = fixtureData()
+    delete data.injection
+    return { json: async () => data }
+  }
+  const legacyTree = (await renderPanel(wpLegacy, stubLegacy, { sessionId: 's-probe' })).tree
+  const legacyCost = stubLegacy.walk(legacyTree)
+    .find((node) => typeof node.children?.[0] === 'string' && node.children[0].startsWith('注入消耗'))
+  check(legacyCost === undefined, '数据面没有 injection 字段时不渲染消耗提示（老 Host 兼容）')
+
   // ------------------------------------------------- 7b. 分组档位一致提示
   //
   // 用户要求：分组内工具档位一致时，在分组头给一枚「全部默认可用」这样的提示；
@@ -527,6 +563,8 @@ async function renderPanel(panel, stub, props) {
   const toggleAll = nodes.find((node) => typeof node.props?.['aria-label'] === 'string'
     && (node.props['aria-label'] === '收起所有分组' || node.props['aria-label'] === '展开所有分组'))
   check(toggleAll?.children?.[0] === '全部收起', '全局面板顶部同样有「全部收起」按钮')
+  const globalCost = nodes.find((node) => typeof node.children?.[0] === 'string' && node.children[0].startsWith('注入消耗'))
+  check(globalCost !== undefined, '全局面板同样给出注入消耗提示')
 }
 
 // ---------------------------------------------------------------- 9. 关闭自动发现开关
@@ -610,6 +648,16 @@ async function renderPanel(panel, stub, props) {
   const closedData = () => ({
     ...fixtureData(),
     autoDiscover: { enabled: false, origin: 'workspace', global: true, workspace: false },
+    // 关闭 = 插件整体退出：没有可发现索引，消耗为 0（面板要如实说「不注入」）。
+    injection: {
+      available: false,
+      tools: 0,
+      budgetChars: 4000,
+      truncated: false,
+      section: { chars: 0, approxTokens: 0, tools: 0 },
+      full: { chars: 0, approxTokens: 0, tools: 0 },
+      totalApproxTokens: 0,
+    },
     // 关闭态的数据面按新语义给出：除了入口工具仍报 blocked + origin=auto-discover
     // （它随插件退出一起摘掉），其余一律直通报 default + origin=none。
     //
@@ -635,6 +683,9 @@ async function renderPanel(panel, stub, props) {
   const closedBanner = offBanner(closed.tree)
   check(closedBanner !== undefined, '数据面已关闭时显示提示条')
   check(closedBanner.children[0].includes('不再显示档位，也不可编辑'), '数据面已关闭时提示条说明列表已锁定')
+  const closedCost = stub2.walk(closed.tree).find((node) => typeof node.children?.[0] === 'string'
+    && node.children[0].startsWith('注入消耗'))
+  check(closedCost?.children?.[0]?.includes('没有可发现工具') === true, '关闭态消耗提示如实说「不注入索引」')
   // 关闭态下三档开关整排**不渲染**：那仍然是用插件的方式描述工具，而关闭后
   // 工具就是原样全量进声明，没有档位可言（2026-12-07 语义）。
   check(bucketButtons(closed.tree).length === 0, '数据面已关闭时行内不再渲染三档开关')

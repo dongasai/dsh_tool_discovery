@@ -26,6 +26,7 @@
 | 2026-12-13T22:20:00+08:00 | 注入正文改为「索引本体」 | **用户反馈**：第一条标记只有一句「已为本会话注入可发现工具索引…」，`可被发现的工具也没有`——GUI 里点开看不到到底哪些工具可发现。**修法**：① `buildIndex` 拆成 `computeIndexText`（纯计算）+ `buildIndex`（算完顺带补投标记）；② `announceIndex(agent, text)` 的正文改成 `导语 + 索引原文`，与 system prompt 段落**逐字同源**；③ `agent/created` 用现算索引判断（空索引不投）；④ 删掉不再需要的 `countDiscoverableTools`。**有意接受**「同一份清单出现两次」：段落每步现算、抗压缩，消息是 GUI 可见的会话快照；为省 token 去掉段落会让压缩后模型看不见索引。**回归防线**：`probe.mjs` 204 → **209** 项（断言正文含每个可发现工具名、不含默认档工具、与段落逐字同源；兜底补投的那条也带完整清单；历史里是旧版一句话正文时补投带清单的新正文）；变异验证：正文退回一句话 → 断言炸；把去重退回「有标记就跳过」→ 升级补投断言炸。
 
 | 2026-12-13T23:20:00+08:00 | 注入改为「每会话一次 + 完整清单」 | **用户反馈两条**：①「这个注入,每次用户消息都注入? 这对么?」——工具陆续注册让现算正文每步都变，按正文内容去重就变成反复补投；②「为什么不全部列出?」——标记沿用了段落的 `indexBudgetChars` 截断（尾行「还有 N 个未列出」）。**修法**：① 去重改按 `source.injectionVersion`（`INJECTION_VERSION = 1`），每会话只投一次；只有标记格式变了才 +1，老会话补投一次；② 标记正文改用 `computeIndexText(agent, { full: true })`，**全部列出、不截断**；③ 段落保持预算截断，尾行明确指向「完整清单见本会话的 plugin:tool-discovery 注入条目」；④ 正文行格式抽成 `formatRow`，段落与标记共用。**回归防线**：`probe.mjs` 209 → **214** 项（标记带 `injectionVersion`、工具后注册不补投、预算极紧时段落截断而标记完整且无「还有 N 个」、段落尾行指向注入条目）；三条变异验证全部被抓住（去掉版本去重 / 完整清单也吃预算 / 去掉尾行提示）。
+| 2026-12-13T23:40:00+08:00 | 面板加「注入消耗」粗估提示 | **用户要求**：`工具发现·工作区` 要给出注入的大致消耗情况。**改动**：① 索引渲染拆成 `discoverableRows` + `renderIndex`（段落与标记共用），`computeIndexText` 只做取数；② 新增 `estimateTokens`（CJK 1.5 字/token、其余 4 字符/token，仅提示用）与 `describeInjectionCost(policy, tools)`，数据面多 `injection`：完整清单/段落的 `chars`、`approxTokens`、实际列出的 `tools` 行数、`truncated`、`totalApproxTokens`；③ 面板在开关行下常驻一行：`完整清单 9.8 KB · ≈3.0k tokens；提示词段落 1.2 KB · ≈400 tokens（已按 indexBudgetChars 截断，段落只列 12/64 个）；合计 ≈3.4k tokens/轮`，tooltip 讲口径；老 Host 无该字段时不渲染，关闭态说「不注入索引」。**回归防线**：`probe.mjs` 214 → **224** 项（数据面带消耗、合计=两段之和、预算紧时段落截断而完整清单列出全部、关闭态消耗为 0）；`client.mjs` 132 → **142** 项（消耗行文案/粗估标记/截断说明、全局面板同样有、老 Host 不渲染、关闭态如实说）。三条变异验证全部被抓住（完整清单退化成段落 / 老 Host 硬渲染 / token 粗估恒 0）。
 
 ---
 
@@ -136,7 +137,7 @@ graph TD
 | 面 | 用途 |
 | --- | --- |
 | `tool_discovery` 工具 | `{ query, name, activate, limit }`；`activate:true` 把命中工具加进本会话声明 |
-| `GET /tool-discovery/data[?sessionId=|?workspacePath=]` | 面板读：工具全集 + 每工具档位 + 来源分组 + 两层策略原文 + `admission.installed`。**工具全集按视图分作用域**：不带参数（全局面板）= 全局视图 ∪ 所有活 agent；带 `sessionId` / `workspacePath`（工作区面板）= 全局视图 ∪ **同一工作区**的活 agent ∪ 显式那个 agent |
+| `GET /tool-discovery/data[?sessionId=|?workspacePath=]` | 面板读：工具全集 + 每工具档位 + 来源分组 + 两层策略原文 + **`injection`（注入消耗粗估）** + `admission.installed`。**工具全集按视图分作用域**：不带参数（全局面板）= 全局视图 ∪ 所有活 agent；带 `sessionId` / `workspacePath`（工作区面板）= 全局视图 ∪ **同一工作区**的活 agent ∪ 显式那个 agent |
 | `POST /tool-discovery/policy` | 面板写：`{ scope: 'global'\|'workspace', workspacePath?, value }`，原子落盘 |
 | `systemPrompt` 段落 `tool-discovery:index` | 可发现工具的一行索引（`order = TOOLS_SDK 前 1`） |
 | `ctx.tools.guard()` | 只拦屏蔽档 |
@@ -316,6 +317,31 @@ GUI 的「上下文注入」列表**只列 `user/message` 事件**，而索引�
 > `kind` 当展示名，写成包名或不存在的常量（历史上写成未定义的 `PACKAGE_NAME`）要么显示错、
 > 要么整条投递在 `catch` 里静默丢掉。新增同类标记时同步 `INJECTION_PLUGIN` / `INJECTION_KIND`。
 
+### 注入消耗粗估（面板提示）
+
+面板要能回答「这套索引大概占多少上下文」。`describeInjectionCost(policy, tools)` 用**面板同一份工具表**
+算两段文本：完整清单（`renderIndex(..., { full: true })`）与提示词段落（受 `indexBudgetChars` 截断），
+再把字符数与粗估 token 放进数据面：
+
+```json
+"injection": {
+  "available": true, "tools": 64, "budgetChars": 4000, "truncated": true,
+  "section": { "chars": 1200, "approxTokens": 400, "tools": 12 },
+  "full": { "chars": 9800, "approxTokens": 3000, "tools": 64 },
+  "totalApproxTokens": 3400
+}
+```
+
+- **两段都进每轮请求**：段落每步现算；完整清单只投一次，但作为会话消息每轮随历史重发——所以合计才是
+  「每轮固定开销」，面板文案必须这么写。
+- `section.tools` / `full.tools` 是**实际列出的行数**（`- ` 开头的行数），用来讲清「段落只列了 12/64 个」；
+  预算紧到「列不下」时 `truncated` 也为真。
+- `estimateTokens` 是**粗估**（CJK 1.5 字/token、其余 4 字符/token），只用于提示，不进任何判定；
+  面板文案必须带「（粗估）」与「≈」。
+- 关闭自动发现 / 入口被屏蔽 / 没有可发现工具时 `available: false`（字符与 token 都是 0），面板如实说
+  「当前没有可发现工具，提示词里不注入索引」。
+- 老 Host 的数据面没有这个字段：面板检测到 `data.injection === undefined` 就不渲染这一行。
+
 ---
 
 ## 浏览器半边（client.js）
@@ -348,6 +374,8 @@ GUI 的「上下文注入」列表**只列 `user/message` 事件**，而索引�
 - **悬停高亮**：工具行与供应商分组头在鼠标悬停时换带底色的样式（单值 `hover` 状态 + `.12s` 过渡，同一时刻只高亮一个）；
   底色必须用 `--dsw-alias-interactive-bg-hover-accent`（**不要用 `bg-layer-1/2/3`**：浅色主题下那三个 token 全解析成纯白，悬停等于没画，2026-11-14 踩过）；
 - **工作区面板只跟当前会话**，无工作区切换下拉；无会话上下文时只读且保存被拒。
+- **注入消耗提示**：开关那行下面常驻一行粗估（完整清单 / 提示词段落各多少字符与 token、合计每轮多少），
+  tooltip 讲清口径与「两段都在每轮请求里」；老 Host 没有 `injection` 字段时不渲染。
 
 ---
 
@@ -396,8 +424,8 @@ ln -s <本仓绝对路径> node_modules/@dongasai/dsh-tool-discovery
 ## 测试策略
 
 ```bash
-node probe/probe.mjs      # 214 项断言，全绿才可交付
-node probe/client.mjs     # 132 项断言：浏览器半边 UI 行为（文案/角标/悬停/入口工具两档/分组状态提示/分组来源提示/顶部折叠按钮/关闭自动发现开关）+ 悬停底色可见性
+node probe/probe.mjs      # 224 项断言，全绿才可交付
+node probe/client.mjs     # 142 项断言：浏览器半边 UI 行为（文案/角标/悬停/入口工具两档/分组状态提示/分组来源提示/顶部折叠按钮/关闭自动发现开关）+ 悬停底色可见性
 node probe/universe.mjs   # 真实工具全集分组模拟，打卡「其他」残留
 ```
 
@@ -497,15 +525,15 @@ schema（`filter` 直接剔除、`defer` 打标记），所以**不能与 activa
 
 ## 相关文件清单
 
-- `index.js` — Host 半边（1915 行；策略视图收敛为 `makePolicyView`，含「关闭自动发现」总开关与「上下文注入」标记）
-- `client.js` — 浏览器半边（844 行；含「关闭自动发现」开关）
-- `probe/probe.mjs` — 主探针（1469 行，214 项断言，19 个用例段）
-- `probe/client.mjs` — 浏览器半边探针（React 桩，688 行 / 132 项断言）
+- `index.js` — Host 半边（1992 行；策略视图收敛为 `makePolicyView`，含「关闭自动发现」总开关与「上下文注入」标记）
+- `client.js` — 浏览器半边（873 行；含「关闭自动发现」开关）
+- `probe/probe.mjs` — 主探针（1492 行，224 项断言，19 个用例段）
+- `probe/client.mjs` — 浏览器半边探针（React 桩，739 行 / 142 项断言）
 - `probe/universe.mjs` — 真实工具全集分组模拟（86 行）
 - `probe/universe-tools.json` — 工具名快照（109 个名字）
 - `cordis.patch.yml` — bundle patch 与默认配置（41 行）
 - `package.json` — bundle 元数据（42 行）
-- `README.md` — 面向用户的手册（242 行）
+- `README.md` — 面向用户的手册（243 行）
 - `LICENSE` — MIT
 - `icon.svg` — 面板图标
 - `.mcp.json` — 项目 MCP 声明（qbittorrent，与本插件无关）

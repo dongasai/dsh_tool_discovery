@@ -344,6 +344,15 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   check(data.body.tools.some((tool) => tool.name === 'web_search'), '数据路由给出工具表')
   check(data.body.workspaces.length === 1, '数据路由带工作区列表')
 
+  // 注入消耗：数据面要给出「完整清单 / 提示词段落」各多少字符、粗略 token，以及合计每轮开销。
+  check(data.body.injection?.available === true, '数据面带注入消耗（有可发现工具）')
+  check(data.body.injection.full.chars > 0 && data.body.injection.section.chars > 0, '完整清单与段落都给字符数')
+  check(data.body.injection.full.approxTokens > 0, '给出 token 粗估')
+  check(
+    data.body.injection.totalApproxTokens === data.body.injection.section.approxTokens + data.body.injection.full.approxTokens,
+    '合计 = 段落 + 完整清单',
+  )
+
   const saved = await callRoute(policyRoute, 'POST', '/tool-discovery/policy', {
     scope: 'workspace',
     workspacePath: ws,
@@ -353,6 +362,18 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   check(existsSync(join(ws, '.dsh', 'tool-policy.json')), '工作区策略文件落盘')
   const disk = JSON.parse(readFileSync(join(ws, '.dsh', 'tool-policy.json'), 'utf8'))
   check(disk.default.includes('web_search') && disk.blocked.includes('danger_tool'), '落盘内容正确')
+
+  // 预算极紧时：段落被截断（truncated），完整清单仍全量——两段字符数应拉开。
+  const wsTight = join(tmp, 'ws-route-tight')
+  mkdirSync(join(wsTight, '.dsh'), { recursive: true })
+  writeFileSync(join(wsTight, '.dsh', 'tool-policy.json'), JSON.stringify({
+    default: [], blocked: [], indexBudgetChars: 200,
+  }))
+  const tight = await callRoute(dataRoute, 'GET', `/tool-discovery/data?workspacePath=${encodeURIComponent(wsTight)}`)
+  check(tight.body.injection.truncated === true, '预算紧时消耗提示标记「已截断」')
+  check(tight.body.injection.section.tools < tight.body.injection.full.tools, '段落只列了部分工具（被预算截断）')
+  check(tight.body.injection.full.tools === tight.body.injection.tools, '完整清单列出全部可发现工具（不受预算截断）')
+  check(tight.body.injection.budgetChars === 200, '消耗提示带出生效的 indexBudgetChars')
 
   const badScope = await callRoute(policyRoute, 'POST', '/tool-discovery/policy', { scope: 'nope' })
   check(badScope.status === 400, '非法 scope 被拒')
@@ -1086,6 +1107,8 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   check(!followDeclared.includes('tool_discovery'), '全局关闭自动发现时，没写的工作区同样关掉')
   const followData = await callRoute(followCtx.__.routes.get('/tool-discovery/data'), 'GET', '/tool-discovery/data')
   check(followData.body.autoDiscover?.origin === 'global', '跟随全局时来源报「全局」')
+  check(followData.body.injection?.available === false, '关闭自动发现时消耗提示报「无注入」')
+  check(followData.body.injection.full.chars === 0, '关闭时完整清单不产生字符开销')
 
   // 工作区可以显式打开，覆盖全局关闭：全局是底、工作区优先。
   const wsOpen = join(tmp, 'ws-auto-open')
