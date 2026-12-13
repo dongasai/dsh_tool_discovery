@@ -27,6 +27,7 @@
 
 | 2026-12-13T23:20:00+08:00 | 注入改为「每会话一次 + 完整清单」 | **用户反馈两条**：①「这个注入,每次用户消息都注入? 这对么?」——工具陆续注册让现算正文每步都变，按正文内容去重就变成反复补投；②「为什么不全部列出?」——标记沿用了段落的 `indexBudgetChars` 截断（尾行「还有 N 个未列出」）。**修法**：① 去重改按 `source.injectionVersion`（`INJECTION_VERSION = 1`），每会话只投一次；只有标记格式变了才 +1，老会话补投一次；② 标记正文改用 `computeIndexText(agent, { full: true })`，**全部列出、不截断**；③ 段落保持预算截断，尾行明确指向「完整清单见本会话的 plugin:tool-discovery 注入条目」；④ 正文行格式抽成 `formatRow`，段落与标记共用。**回归防线**：`probe.mjs` 209 → **214** 项（标记带 `injectionVersion`、工具后注册不补投、预算极紧时段落截断而标记完整且无「还有 N 个」、段落尾行指向注入条目）；三条变异验证全部被抓住（去掉版本去重 / 完整清单也吃预算 / 去掉尾行提示）。
 | 2026-12-13T23:40:00+08:00 | 面板加「注入消耗」粗估提示 | **用户要求**：`工具发现·工作区` 要给出注入的大致消耗情况。**改动**：① 索引渲染拆成 `discoverableRows` + `renderIndex`（段落与标记共用），`computeIndexText` 只做取数；② 新增 `estimateTokens`（CJK 1.5 字/token、其余 4 字符/token，仅提示用）与 `describeInjectionCost(policy, tools)`，数据面多 `injection`：完整清单/段落的 `chars`、`approxTokens`、实际列出的 `tools` 行数、`truncated`、`totalApproxTokens`；③ 面板在开关行下常驻一行：`完整清单 9.8 KB · ≈3.0k tokens；提示词段落 1.2 KB · ≈400 tokens（已按 indexBudgetChars 截断，段落只列 12/64 个）；合计 ≈3.4k tokens/轮`，tooltip 讲口径；老 Host 无该字段时不渲染，关闭态说「不注入索引」。**回归防线**：`probe.mjs` 214 → **224** 项（数据面带消耗、合计=两段之和、预算紧时段落截断而完整清单列出全部、关闭态消耗为 0）；`client.mjs` 132 → **142** 项（消耗行文案/粗估标记/截断说明、全局面板同样有、老 Host 不渲染、关闭态如实说）。三条变异验证全部被抓住（完整清单退化成段落 / 老 Host 硬渲染 / token 粗估恒 0）。
+| 2026-12-14T00:20:00+08:00 | 注入清单挪出模型上下文（v2） | **用户疑问**：「每次消息都注入,而且每次都那么长的内容,会不会占用较多的上下文空间?」实测那条 v1 注入消息 **7749 字符 / ≈2171 tokens / 96 行**，而它作为会话消息**每轮随历史重发**——GUI 可见性功能变成了每轮 2k tokens 的固定开销。**修法**：① 正文改成一句固定说明 `INJECTION_TEXT`（约 90 字）；② 完整清单移到 `source.discoverable`（工具名顿号连接），GUI 展开可见，**不进模型**（已核实 pi-ai / deepseek 适配器只读 role/content）；③ `INJECTION_VERSION` 1 → 2，老会话补投一条 v2；④ 面板消耗口径改为「提示词段落 + 注入正文」，`guiList` 单列且不计入；⑤ 删掉只为拼正文而生的 `computeIndexText(..., { full: true })` 使用点（`renderIndex` 的 full 分支保留给面板成本估算）。**回归防线**：`probe.mjs` 224 → **227** 项（正文 < 200 字且不含清单行、`source.discoverable` 只含可发现档、预算再紧正文仍短、v1 历史补投 v2、合计 = 段落 + 正文且不含清单）；`client.mjs` 142 → **144** 项（消耗行改成「段落 + 正文 + 清单只在 source」）。两条变异验证被抓住（清单塞回正文 / 把 source 清单算进合计）。
 
 ---
 
@@ -298,11 +299,12 @@ GUI 的「上下文注入」列表**只列 `user/message` 事件**，而索引�
 | 环节 | 做法 |
 | --- | --- |
 | 消息构造 | 宿主的 `createUserMessage`，`source = { kind: 'plugin:tool-discovery', plugin: 'tool-discovery' }`；GUI 直接展示裸 `kind` |
-| 消息正文 | **完整清单**：`computeIndexText(agent, { full: true })`，`<available-tools-index>` 骨架 + **每个**可发现工具一行（不受 `indexBudgetChars` 截断），前面加一句导语。只发「已注入」等于让人再去别处找（2026-12-13 用户第二次反馈）；只列被预算截断的前 N 个同样被否（「为什么不全部列出」） |
+| 消息正文 | **一句固定说明**（`INJECTION_TEXT`，约 90 字）：模型每轮都会重发这条消息，塞清单等于每轮白烧上下文（2026-12-14 用户提出）。只发「已注入」被否过，所以正文明确写「索引在 system prompt 的 `<available-tools-index>` 段落里、用 tool_discovery 检索」 |
+| source 清单 | **完整清单放 `source.discoverable`**（工具名顿号连接），GUI 展开可见；`source` 只供宿主记账与界面展示，**适配器只把 `content` 发给模型**（pi-ai / deepseek 适配器只读 role/content，已核实） |
 | 解析宿主构造器 | 本插件常是 `link:` 安装，模块路径下没有宿主依赖树：① `import('@deepseek-ai/dsh-llm')` → ② `createRequire(process.argv[1])` 那棵宿主依赖树 → ③ `$DSH_HOME/profiles/node_modules`。**全失败只 warn 一次、不投**，不手搓「同形状」消息 |
 | 触发点 1 | `agent/created`：赶在第一步之前入队（与 OpenViking 启动画像同款时机），首条消息就能看到完整清单 |
 | 触发点 2 | `buildIndex` 首次产出非空索引：创建那一刻工具还没注册齐（算出 0 个）时补投 |
-| 去重 | 按**格式版本** `source.injectionVersion`（当前 1）：进程内 `WeakMap<agent, 版本>` 快路径 + 会话历史（`session.ownEvents()` 里同 kind 的 `user/message`）+ 待投队列（`inbox.nextTurn/nextStep`）。**每会话只投一次**——工具是陆续注册的，现算正文每步都可能变，按正文比会连投多条（2026-12-13 用户报「每条用户消息都注入」的根因）。只有标记格式变了才把 `INJECTION_VERSION` +1，老会话补投一次新格式 |
+| 去重 | 按**格式版本** `source.injectionVersion`（当前 2）：进程内 `WeakMap<agent, 版本>` 快路径 + 会话历史（`session.ownEvents()` 里同 kind 的 `user/message`）+ 待投队列（`inbox.nextTurn/nextStep`）。**每会话只投一次**——工具是陆续注册的，现算正文每步都可能变，按正文比会连投多条（2026-12-13 用户报「每条用户消息都注入」的根因）。只有标记格式变了才把 `INJECTION_VERSION` +1，老会话补投一次新格式 |
 | 跳过条件 | 关闭自动发现、`tool_discovery` 被屏蔽、当前没有可发现工具（完整清单为空）、agent 没有 `inject` |
 | 失败处理 | 投递异常只 warn 一次、**不占位**，下一步可重试；`announcingAgents` 防并发重复 |
 
@@ -327,19 +329,25 @@ GUI 的「上下文注入」列表**只列 `user/message` 事件**，而索引�
 "injection": {
   "available": true, "tools": 64, "budgetChars": 4000, "truncated": true,
   "section": { "chars": 1200, "approxTokens": 400, "tools": 12 },
-  "full": { "chars": 9800, "approxTokens": 3000, "tools": 64 },
-  "totalApproxTokens": 3400
+  "message": { "chars": 90, "approxTokens": 40 },
+  "guiList": { "chars": 1500, "tools": 64 },
+  "totalApproxTokens": 440
 }
 ```
 
-- **两段都进每轮请求**：段落每步现算；完整清单只投一次，但作为会话消息每轮随历史重发——所以合计才是
-  「每轮固定开销」，面板文案必须这么写。
-- `section.tools` / `full.tools` 是**实际列出的行数**（`- ` 开头的行数），用来讲清「段落只列了 12/64 个」；
+- **进模型的只有两处**：提示词段落（每步现算）+ 注入消息的正文（一句）。注入消息**每轮随历史重发**，
+  所以正文不能放清单；`source.discoverable` 不随请求发出。合计 = 这两段。
+- `section.tools` 是**实际列出的行数**（`- ` 开头的行数），用来讲清「段落只列了 12/64 个」；
   预算紧到「列不下」时 `truncated` 也为真。
+- `guiList` 是 `source.discoverable` 里那份清单（只在 GUI 可见），**不计入 `totalApproxTokens`**——
+  它不进模型上下文，算进去会误导。
 - `estimateTokens` 是**粗估**（CJK 1.5 字/token、其余 4 字符/token），只用于提示，不进任何判定；
   面板文案必须带「（粗估）」与「≈」。
 - 关闭自动发现 / 入口被屏蔽 / 没有可发现工具时 `available: false`（字符与 token 都是 0），面板如实说
   「当前没有可发现工具，提示词里不注入索引」。
+- **历史教训（2026-12-14）**：曾把 96 行完整清单放进注入消息正文，实测 7749 字 / ≈2171 tokens，
+  而这条消息每轮都随历史重发——一个「让人看得见」的功能变成每轮 2k tokens 的固定开销。
+  结论：**凡是要进模型的东西，按每轮成本算；只为 GUI 看的东西放 `source`。**
 - 老 Host 的数据面没有这个字段：面板检测到 `data.injection === undefined` 就不渲染这一行。
 
 ---
@@ -424,8 +432,8 @@ ln -s <本仓绝对路径> node_modules/@dongasai/dsh-tool-discovery
 ## 测试策略
 
 ```bash
-node probe/probe.mjs      # 224 项断言，全绿才可交付
-node probe/client.mjs     # 142 项断言：浏览器半边 UI 行为（文案/角标/悬停/入口工具两档/分组状态提示/分组来源提示/顶部折叠按钮/关闭自动发现开关）+ 悬停底色可见性
+node probe/probe.mjs      # 227 项断言，全绿才可交付
+node probe/client.mjs     # 144 项断言：浏览器半边 UI 行为（文案/角标/悬停/入口工具两档/分组状态提示/分组来源提示/顶部折叠按钮/关闭自动发现开关）+ 悬停底色可见性
 node probe/universe.mjs   # 真实工具全集分组模拟，打卡「其他」残留
 ```
 
@@ -525,10 +533,10 @@ schema（`filter` 直接剔除、`defer` 打标记），所以**不能与 activa
 
 ## 相关文件清单
 
-- `index.js` — Host 半边（1992 行；策略视图收敛为 `makePolicyView`，含「关闭自动发现」总开关与「上下文注入」标记）
-- `client.js` — 浏览器半边（873 行；含「关闭自动发现」开关）
-- `probe/probe.mjs` — 主探针（1492 行，224 项断言，19 个用例段）
-- `probe/client.mjs` — 浏览器半边探针（React 桩，739 行 / 142 项断言）
+- `index.js` — Host 半边（2021 行；策略视图收敛为 `makePolicyView`，含「关闭自动发现」总开关与「上下文注入」标记）
+- `client.js` — 浏览器半边（874 行；含「关闭自动发现」开关）
+- `probe/probe.mjs` — 主探针（1498 行，227 项断言，19 个用例段）
+- `probe/client.mjs` — 浏览器半边探针（React 桩，743 行 / 144 项断言）
 - `probe/universe.mjs` — 真实工具全集分组模拟（86 行）
 - `probe/universe-tools.json` — 工具名快照（109 个名字）
 - `cordis.patch.yml` — bundle patch 与默认配置（41 行）

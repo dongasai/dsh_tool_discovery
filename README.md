@@ -146,7 +146,7 @@ Host 半边（`index.js`）改完要重启 `dsh web`；浏览器半边（`client
 | 分组折叠 | 点分组头折叠/展开该供应商；分组头右侧有「全部设为 …」快捷开关；**顶部「全部收起 / 全部展开」按钮**一键切换当前可见分组（全展开时显示「全部收起」，全收起后变「全部展开」） |
 | 分组状态提示 | 组内工具**档位一致**时，分组头挂一枚「全部默认可用 / 全部可发现 / 全部屏蔽」药丸（默认可用偏绿、屏蔽偏红、**可发现深灰底白字**——用主题反转色对，深色主题自动反转）；混档不挂。按草稿算，点开关或整组设档后立刻更新 |
 | 按名过滤 | 顶部输入框按工具名实时过滤（区分大小写无关的子串匹配） |
-| 注入消耗 | 两段索引都进每轮请求，所以面板给一行**粗估**：`完整清单 9.8 KB · ≈3.0k tokens；提示词段落 1.2 KB · ≈400 tokens（已按 indexBudgetChars 截断，段落只列 12/64 个）；合计 ≈3.4k tokens/轮`。口径是中文 1.5 字/token、其余 4 字符/token，只作量级参考；关闭自动发现时如实说「不注入索引」 |
+| 注入消耗 | 只有两处进模型：提示词段落 + 注入正文，所以面板给一行**粗估**：`提示词段落 3.9 KB · ≈1.1k tokens（已按 indexBudgetChars 截断，只列 34/98 个）+ 注入正文 90 字 · ≈40 tokens；合计 ≈1.2k tokens/轮。完整清单（98 个名字）只放在 source 字段里供这里查看，不进模型上下文`。口径是中文 1.5 字/token、其余 4 字符/token，只作量级参考；关闭自动发现时如实说「不注入索引」 |
 
 ## 供应商分组
 
@@ -169,7 +169,7 @@ Host 半边（`index.js`）改完要重启 `dsh web`；浏览器半边（`client
 | --- | --- |
 | 视图过滤 | **步级准入**（`ToolsService.resolve` 收窄 `toolSet.view(agent)`）；老宿主（<= 0.2.1）退回 `system-prompt/assemble` 瀑布 |
 | 索引注入 | `ctx.systemPrompt.section()`，`order` 取 `TOOLS_SDK` 前 1 |
-| 上下文注入标记 | `agent.inject(createUserMessage(...))`，`source.kind = plugin:tool-discovery`、`source.injectionVersion`，**正文是完整清单**（全部可发现工具一行，不受 `indexBudgetChars` 截断）；`agent/created` 时投一次（赶在第一步之前），工具晚注册时由首次产出索引兜底；**每会话只投一次**（按版本去重，不按正文——工具陆续注册会让正文每步都变） |
+| 上下文注入标记 | `agent.inject(createUserMessage(...))`，`source.kind = plugin:tool-discovery` + `injectionVersion` + `discoverable`（完整清单，GUI 可见、不进模型）；正文只有一句说明（模型每轮会重发它）；`agent/created` 时投一次，工具晚注册时由首次产出索引兜底；**每会话只投一次**（按版本去重，不按正文） |
 | 执行拒绝 | `ctx.tools.guard()`，只拦屏蔽档（总开关关闭时 `tool_discovery` 与其余非默认可用工具都在这一档） |
 | 关闭自动发现 | 策略视图上的 `autoDiscover`（工作区覆盖全局）；关闭时 `bucketOf` **先于屏蔽名单**判定：除入口工具外一律 `default`（直通），`buildIndex` 直接返回空串且不枚举工具表 |
 | 工具表 | `ctx.tools.schemas(agent)` |
@@ -235,8 +235,8 @@ tools.resolve({ agent, ... })  →  systemPrompt.assemble({ ..., toolSet })
 ## 探针
 
 ```bash
-node probe/probe.mjs      # Host 半边：224 项断言
-node probe/client.mjs     # 浏览器半边：142 项断言（UI 文案 / 角标 / 悬停 / 入口工具两档 / 分组状态提示 / 分组来源提示 / 顶部折叠按钮）
+node probe/probe.mjs      # Host 半边：227 项断言
+node probe/client.mjs     # 浏览器半边：144 项断言（UI 文案 / 角标 / 悬停 / 入口工具两档 / 分组状态提示 / 分组来源提示 / 顶部折叠按钮）
 node probe/universe.mjs   # 供应商分组模拟
 ```
 

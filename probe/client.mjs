@@ -116,8 +116,9 @@ function fixtureData() {
       budgetChars: 4000,
       truncated: true,
       section: { chars: 1200, approxTokens: 400, tools: 12 },
-      full: { chars: 9800, approxTokens: 3000, tools: 64 },
-      totalApproxTokens: 3400,
+      message: { chars: 86, approxTokens: 40 },
+      guiList: { chars: 1500, tools: 64 },
+      totalApproxTokens: 440,
     },
     admission: { installed: true },
     tools: [
@@ -400,10 +401,12 @@ async function renderPanel(panel, stub, props) {
   const costText = cost?.children?.[0] ?? ''
   check(cost !== undefined, '工作区面板给出注入消耗提示')
   check(costText.includes('（粗估）') && costText.includes('≈'), '消耗提示标明是粗估')
-  check(costText.includes('完整清单 9.8 KB') && costText.includes('≈3.0k tokens'), '列出完整清单的字符与 token 粗估')
   check(costText.includes('提示词段落 1.2 KB') && costText.includes('≈400 tokens'), '列出提示词段落的字符与 token 粗估')
-  check(costText.includes('已按 indexBudgetChars 截断，段落只列 12/64 个'), '段落被预算截断时说明只列了多少个')
-  check(costText.includes('合计 ≈3.4k tokens/轮'), '给出合计的每轮开销')
+  check(costText.includes('已按 indexBudgetChars 截断，只列 12/64 个'), '段落被预算截断时说明只列了多少个')
+  check(costText.includes('注入正文 86 字') && costText.includes('≈40 tokens'), '列出注入正文（模型可见的那句）的消耗')
+  check(costText.includes('合计 ≈440 tokens/轮'), '合计只算进模型的两段')
+  check(costText.includes('完整清单（64 个名字）只放在 source 字段里供这里查看，不进模型上下文'), '讲清完整清单放在 source、不进模型')
+  check(!costText.includes('9.8 KB'), '不再把完整清单算作上下文开销')
   check(cost?.props?.title?.includes('仅作量级参考') === true, '消耗提示的 tooltip 讲清粗估口径')
 
   // 老 Host 没有 injection 字段时不渲染这一行（面板比 Host 新也不能报错）。
@@ -655,7 +658,8 @@ async function renderPanel(panel, stub, props) {
       budgetChars: 4000,
       truncated: false,
       section: { chars: 0, approxTokens: 0, tools: 0 },
-      full: { chars: 0, approxTokens: 0, tools: 0 },
+      message: { chars: 0, approxTokens: 0 },
+      guiList: { chars: 0, tools: 0 },
       totalApproxTokens: 0,
     },
     // 关闭态的数据面按新语义给出：除了入口工具仍报 blocked + origin=auto-discover

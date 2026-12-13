@@ -114,16 +114,19 @@ const INJECTION_KIND = `plugin:${INJECTION_PLUGIN}`
  * 只有「标记格式本身变了」才 +1：老会话的历史标记版本低，升级后补投一条新格式，
  * 之后稳定。新增字段/改正文结构时记得一起改这里。
  */
-const INJECTION_VERSION = 1
+const INJECTION_VERSION = 2
 
 /**
- * 注入标记的导语：正文是**完整清单**（全部可发现工具，不受 `indexBudgetChars` 约束），
- * 所以这条消息在 GUI 里点开就能看到到底哪些工具可发现，而不是只有一句「已注入」。
+ * 注入标记的正文（**模型可见**，所以必须短）。
  *
- * 不写「N 个」这类会过期的数字：工具陆续注册，数量只在生成那一刻准确；
- * 正文里的每一行才是判断依据。
+ * 完整清单**不放在正文里**：正文是会话消息，每轮随历史重发——96 行工具列表实测
+ * 7749 字符 / ≈2171 tokens，每轮都白占上下文（2026-12-14 用户提出）。清单改放
+ * `source.discoverable`：`source` 只供宿主记账与 GUI 展示，适配器只把 `content`
+ * 发给模型（pi-ai / deepseek 适配器均只读 role/content，实测核实）。
+ *
+ * 正文也不说「N 个工具」：`agent/created` 那一刻工具可能还没注册完，数字会错着。
  */
-const INDEX_ANNOUNCEMENT_LEAD = '本会话的可发现工具索引（完整清单；system prompt 的同源段落受 indexBudgetChars 截断，以这里为准）：'
+const INJECTION_TEXT = '本会话已开启按需发现：未默认加载的工具在 system prompt 的 <available-tools-index> 段落里（受 indexBudgetChars 截断）；需要时用 tool_discovery 检索或激活。'
 
 /** 激活集合的 session projection 键。 */
 const ACTIVATION_KEY = 'tool-discovery:activation'
@@ -467,18 +470,34 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * 现算**完整清单**并尝试投一条 GUI 可见的「上下文注入」标记。
+   * 现算可发现工具名单并尝试投一条 GUI 可见的「上下文注入」标记。
    *
-   * 标记与段落同源（同一套档位判定），但不受索引预算截断：用户点开要看到全部工具，
-   * 而不是「还有 N 个未列出」。
+   * 标记与段落同源（同一套档位判定：`discoverableRows` → `renderIndex`），但清单放
+   * `source` 里、不占模型上下文；正文只留一句说明。
    *
    * @param agent - 目标 agent。
    * @returns {void}
    */
   function offerIndexAnnouncement(agent) {
-    const full = computeIndexText(agent, { full: true })
-    if (full === '') return
-    announceIndex(agent, full)
+    if (agent === undefined || agent === null) return
+    let policy
+    try {
+      policy = policyFor(agent)
+    } catch {
+      return
+    }
+    if (policy.autoDiscover === false) return
+    // 入口被屏蔽时清单没有意义：这些工具只能靠 tool_discovery 激活，它已经调不到了。
+    if (policy.bucketOf(TOOL_DISCOVERY) === 'blocked') return
+    let schemas
+    try {
+      schemas = ctx.tools.schemas(agent)
+    } catch {
+      return
+    }
+    const rows = discoverableRows(policy, schemas)
+    if (rows.length === 0) return
+    announceIndex(agent, rows.map((row) => row.name))
   }
 
   // ---------------------------------------------------------------- 步级准入闸
@@ -698,21 +717,21 @@ export function apply(ctx, config = {}) {
   /**
    * 投一条 GUI 可见的「上下文注入」标记（幂等 + 失败开放）。
    *
-   * 正文是**完整清单**（{@link offerIndexAnnouncement} 传入）：GUI 里点开能看到每个
-   * 可发现工具的名字与一句话说明——只报「已注入」等于让人再去别处找。
+   * 正文是固定的一句说明（{@link INJECTION_TEXT}，模型可见）；**完整清单放
+   * `source.discoverable`**（GUI 展开可见，不进模型上下文）。
    *
-   * **每个会话只投一次**（按 {@link INJECTION_VERSION} 去重）：工具陆续注册会让正文每步
+   * **每个会话只投一次**（按 {@link INJECTION_VERSION} 去重）：工具陆续注册会让清单每步
    * 都变，绝不按内容补投，否则就是「每条用户消息都注入」。升级标记格式时才补一条。
    *
    * 失败只 warn 一次、不占位，下一步还能重试，且不影响索引段落 / 准入闸。
    *
    * @param agent - 目标 agent。
-   * @param text - 完整清单正文（空串直接跳过，不把空索引说成已注入）。
+   * @param names - 可发现工具名（空数组直接跳过，不把空清单说成已注入）。
    * @returns {void}
    */
-  function announceIndex(agent, text) {
+  function announceIndex(agent, names) {
     if (!agent || typeof agent.inject !== 'function') return
-    if (typeof text !== 'string' || text === '') return
+    if (!Array.isArray(names) || names.length === 0) return
     if (announcingAgents.has(agent)) return
     // 快路径：本进程已确认投过当前版本，连会话历史都不用翻（每一步组装都会走到这里）。
     if ((announcedVersions.get(agent) ?? 0) >= INJECTION_VERSION) return
@@ -735,8 +754,14 @@ export function apply(ctx, config = {}) {
           return
         }
         agent.inject(createUserMessage({
-          content: [{ type: 'text', text: `${INDEX_ANNOUNCEMENT_LEAD}\n${text}` }],
-          source: { kind: INJECTION_KIND, plugin: INJECTION_PLUGIN, injectionVersion: INJECTION_VERSION },
+          content: [{ type: 'text', text: INJECTION_TEXT }],
+          source: {
+            kind: INJECTION_KIND,
+            plugin: INJECTION_PLUGIN,
+            injectionVersion: INJECTION_VERSION,
+            // GUI 展开时看这一行；顿号连接，避免 JSON 数组把界面撑成一行裸 JSON。
+            discoverable: names.join('、'),
+          },
         }))
         announcedVersions.set(agent, INJECTION_VERSION)
       } catch (error) {
@@ -978,20 +1003,24 @@ export function apply(ctx, config = {}) {
       .filter((tool) => tool.bucket === 'discoverable' && !RESERVED.has(tool.name))
       .map((tool) => ({ name: tool.name, summary: tool.summary }))
     const sectionText = renderIndex(rows, policy, { full: false })
-    const fullText = renderIndex(rows, policy, { full: true })
     const sectionTokens = estimateTokens(sectionText)
-    const fullTokens = estimateTokens(fullText)
+    const messageTokens = estimateTokens(INJECTION_TEXT)
     /** 文本里实际列出的工具行数（`- name — summary`）。 */
     const listedOf = (text) => text.split('\n').filter((line) => line.startsWith('- ')).length
+    const guiList = rows.map((row) => row.name).join('、')
     return {
-      available: sectionText !== '' || fullText !== '',
+      available: sectionText !== '' || rows.length > 0,
       tools: rows.length,
       budgetChars: policy.budgetChars,
-      // 段落被截断了才需要提示「完整清单在会话里」。
+      // 段落被截断了才需要提示「完整清单在 source 里」。
       truncated: sectionText.includes('个未列出') || sectionText.includes('列不下'),
       section: { chars: sectionText.length, approxTokens: sectionTokens, tools: listedOf(sectionText) },
-      full: { chars: fullText.length, approxTokens: fullTokens, tools: listedOf(fullText) },
-      totalApproxTokens: sectionTokens + fullTokens,
+      // 注入消息的**正文**（模型每轮可见）：句固定说明，几十字。
+      message: { chars: INJECTION_TEXT.length, approxTokens: messageTokens },
+      // 完整清单只在 `source.discoverable` 里给 GUI 看，**不进模型上下文**。
+      guiList: { chars: guiList.length, tools: rows.length },
+      // 真正进模型的每轮开销 = 段落 + 注入正文。
+      totalApproxTokens: sectionTokens + messageTokens,
     }
   }
 

@@ -633,12 +633,13 @@
               : h('p', { style: S.cost, title: INJECTION_COST_HINT },
                 data.injection.available === false
                   ? '注入消耗：当前没有可发现工具，提示词里不注入索引。'
-                  : `注入消耗（粗估）：完整清单 ${formatChars(data.injection.full?.chars ?? 0)} · ≈${formatTokens(data.injection.full?.approxTokens ?? 0)} tokens；`
-                    + `提示词段落 ${formatChars(data.injection.section?.chars ?? 0)} · ≈${formatTokens(data.injection.section?.approxTokens ?? 0)} tokens`
+                  : `注入消耗（粗估）：提示词段落 ${formatChars(data.injection.section?.chars ?? 0)} · ≈${formatTokens(data.injection.section?.approxTokens ?? 0)} tokens`
                     + (data.injection.truncated === true
-                      ? `（已按 indexBudgetChars 截断，段落只列 ${data.injection.section?.tools ?? 0}/${data.injection.full?.tools ?? data.injection.tools ?? 0} 个）`
+                      ? `（已按 indexBudgetChars 截断，只列 ${data.injection.section?.tools ?? 0}/${data.injection.tools ?? 0} 个）`
                       : '')
-                    + `；合计 ≈${formatTokens(data.injection.totalApproxTokens ?? 0)} tokens/轮`),
+                    + ` + 注入正文 ${formatChars(data.injection.message?.chars ?? 0)} · ≈${formatTokens(data.injection.message?.approxTokens ?? 0)} tokens`
+                    + `；合计 ≈${formatTokens(data.injection.totalApproxTokens ?? 0)} tokens/轮。`
+                    + `完整清单（${data.injection.guiList?.tools ?? 0} 个名字）只放在 source 字段里供这里查看，不进模型上下文`),
             autoOff
               ? h('p', { style: S.autoOff, role: 'status' },
                 '自动发现已关闭：本插件整体退出，等价于没装它——所有已注册工具都完整进声明'

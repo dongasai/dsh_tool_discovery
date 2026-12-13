@@ -344,13 +344,14 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   check(data.body.tools.some((tool) => tool.name === 'web_search'), '数据路由给出工具表')
   check(data.body.workspaces.length === 1, '数据路由带工作区列表')
 
-  // 注入消耗：数据面要给出「完整清单 / 提示词段落」各多少字符、粗略 token，以及合计每轮开销。
+  // 注入消耗：只有「段落 + 注入正文」进模型；完整清单在 source 里给 GUI 看，不算上下文。
   check(data.body.injection?.available === true, '数据面带注入消耗（有可发现工具）')
-  check(data.body.injection.full.chars > 0 && data.body.injection.section.chars > 0, '完整清单与段落都给字符数')
-  check(data.body.injection.full.approxTokens > 0, '给出 token 粗估')
+  check(data.body.injection.section.chars > 0 && data.body.injection.message.chars > 0, '段落与注入正文都给字符数')
+  check(data.body.injection.message.chars < 200, '注入正文（模型可见）是一句短说明')
+  check(data.body.injection.guiList.chars > 0 && data.body.injection.guiList.tools > 0, '完整清单只作 GUI 字段返回')
   check(
-    data.body.injection.totalApproxTokens === data.body.injection.section.approxTokens + data.body.injection.full.approxTokens,
-    '合计 = 段落 + 完整清单',
+    data.body.injection.totalApproxTokens === data.body.injection.section.approxTokens + data.body.injection.message.approxTokens,
+    '合计 = 段落 + 注入正文（清单不计入）',
   )
 
   const saved = await callRoute(policyRoute, 'POST', '/tool-discovery/policy', {
@@ -371,8 +372,8 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   }))
   const tight = await callRoute(dataRoute, 'GET', `/tool-discovery/data?workspacePath=${encodeURIComponent(wsTight)}`)
   check(tight.body.injection.truncated === true, '预算紧时消耗提示标记「已截断」')
-  check(tight.body.injection.section.tools < tight.body.injection.full.tools, '段落只列了部分工具（被预算截断）')
-  check(tight.body.injection.full.tools === tight.body.injection.tools, '完整清单列出全部可发现工具（不受预算截断）')
+  check(tight.body.injection.section.tools < tight.body.injection.guiList.tools, '段落只列了部分工具（被预算截断）')
+  check(tight.body.injection.guiList.tools === tight.body.injection.tools, 'source 里的完整清单包含全部可发现工具')
   check(tight.body.injection.budgetChars === 200, '消耗提示带出生效的 indexBudgetChars')
 
   const badScope = await callRoute(policyRoute, 'POST', '/tool-discovery/policy', { scope: 'nope' })
@@ -1108,7 +1109,7 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   const followData = await callRoute(followCtx.__.routes.get('/tool-discovery/data'), 'GET', '/tool-discovery/data')
   check(followData.body.autoDiscover?.origin === 'global', '跟随全局时来源报「全局」')
   check(followData.body.injection?.available === false, '关闭自动发现时消耗提示报「无注入」')
-  check(followData.body.injection.full.chars === 0, '关闭时完整清单不产生字符开销')
+  check(followData.body.injection.guiList.tools === 0, '关闭时连 source 清单也不产生条目')
 
   // 工作区可以显式打开，覆盖全局关闭：全局是底、工作区优先。
   const wsOpen = join(tmp, 'ws-auto-open')
@@ -1223,16 +1224,14 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   check(msg?.source?.kind === 'plugin:tool-discovery', 'source.kind 是 plugin:tool-discovery（GUI 直接展示这个裸 kind）')
   check(msg?.source?.plugin === 'tool-discovery', 'source.plugin 用裸插件名，且常量存在（PACKAGE_NAME 未定义会 ReferenceError）')
   check(msg?.source?.form === undefined, '不声明 form：按不透明体渲染正文，不需要 instructions 的 changes 数组')
-  check(msg?.source?.injectionVersion === 1, 'source 带 injectionVersion（去重按版本，不按正文）')
+  check(msg?.source?.injectionVersion === 2, 'source 带 injectionVersion（去重按版本，不按正文）')
   const injectedText = typeof msg?.content?.[0]?.text === 'string' ? msg.content[0].text : ''
-  const sectionText = indexTextOf(ctx)(agent)
-  check(injectedText.includes('<available-tools-index>'), '标记正文带 <available-tools-index> 段落骨架')
-  check(injectedText.includes('- web_search —') && injectedText.includes('- mcp__mail__send —'), '标记正文列出每个可发现工具（名字 + 一句话说明），不是只说「已注入」')
-  check(!injectedText.includes('- read —'), '默认可用档的工具不出现在清单里（与索引同一套判定）')
-  check(
-    sectionText.split('\n').filter((line) => line.startsWith('- ')).every((line) => injectedText.includes(line)),
-    '标记正文包含索引段落的每一行（同一套档位判定，GUI 里看到的就是模型看到的那份）',
-  )
+  const discoverable = String(msg?.source?.discoverable ?? '')
+  check(injectedText.includes('<available-tools-index>'), '标记正文点明索引段落的位置')
+  check(injectedText.length < 200, '正文是一句短说明（模型每轮都会重发它，不能塞清单）')
+  check(!injectedText.includes('\n- '), '正文里没有工具清单行（清单不进模型上下文）')
+  check(discoverable.includes('web_search') && discoverable.includes('mcp__mail__send'), 'source.discoverable 列出可发现工具名（GUI 展开可见）')
+  check(discoverable.includes('danger_tool') && !discoverable.includes('read'), 'source 清单与档位判定一致：只含可发现档，不含默认档')
   check(
     String(msg?.id ?? '').startsWith('probe-host-'),
     '消息由宿主的 createUserMessage 构造（link 安装下走 argv[1] 那棵依赖树，不是手搓对象）',
@@ -1261,10 +1260,12 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   await emit(tightCtx, 'agent/created', { agent: tightAgent })
   await waitFor(() => tightAgent.injected.length > 0)
   const tightSection = indexTextOf(tightCtx)(tightAgent)
-  const tightText = String(tightAgent.injected[0]?.content?.[0]?.text ?? '')
+  const tightMessage = tightAgent.injected[0]
+  const tightText = String(tightMessage?.content?.[0]?.text ?? '')
+  const tightList = String(tightMessage?.source?.discoverable ?? '')
   check(tightSection.includes('还有') && tightSection.includes('plugin:tool-discovery 注入条目'), '段落超预算时尾行指向注入条目（完整清单）')
-  check(tightText.includes('- web_search —') && tightText.includes('- mcp__mail__send —') && tightText.includes('- danger_tool —'), '注入标记不受 indexBudgetChars 截断，全部列出')
-  check(!tightText.includes('还有'), '标记正文里没有「还有 N 个未列出」')
+  check(tightList.includes('web_search') && tightList.includes('mcp__mail__send') && tightList.includes('danger_tool'), '注入标记的 source 清单不受 indexBudgetChars 截断，全部列出')
+  check(tightText.length < 200 && !tightText.includes('还有'), '预算再紧，模型侧的正文也就一句（清单不占上下文）')
 
   // ③ 恢复会话：会话历史里已经有同版本标记 → 不再投第二遍。
   const sameCtx = boot()
@@ -1281,23 +1282,28 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   await delay(20)
   check(resumed.injected.length === 0, '会话历史里已有同版本标记 → 恢复会话不再投第二遍')
 
-  // ③b 历史里是旧版的一句话（升级前投的）→ 补一条带清单的新正文，不用新开会话。
-  const upgradedCtx = boot()
-  const upgraded = makeInjectAgent('s-inject-upgrade', {
-    events: [{
-      type: 'user/message',
-      data: {
-        source: { kind: 'plugin:tool-discovery', plugin: 'tool-discovery' },
-        content: [{ type: 'text', text: '已为本会话注入可发现工具索引：……（旧版正文）' }],
-      },
-    }],
-  })
-  await emit(upgradedCtx, 'agent/created', { agent: upgraded })
-  await waitFor(() => upgraded.injected.length > 0)
-  check(
-    String(upgraded.injected[0]?.content?.[0]?.text ?? '').includes('- web_search —'),
-    '历史里是旧版正文时补投带清单的新正文（插件升级后老会话也能看到清单）',
-  )
+  // ③b 历史里是旧版标记（无版本号 / 旧版本号）→ 补一条当前版本，不用新开会话。
+  for (const [label, source] of [
+    ['无版本号的旧标记', { kind: 'plugin:tool-discovery', plugin: 'tool-discovery' }],
+    ['版本 1 的旧标记', { kind: 'plugin:tool-discovery', plugin: 'tool-discovery', injectionVersion: 1 }],
+  ]) {
+    const upgradedCtx = boot()
+    const upgraded = makeInjectAgent(`s-inject-upgrade-${String(source.injectionVersion ?? 0)}`, {
+      events: [{
+        type: 'user/message',
+        data: {
+          source,
+          content: [{ type: 'text', text: '（旧版正文）' }],
+        },
+      }],
+    })
+    await emit(upgradedCtx, 'agent/created', { agent: upgraded })
+    await waitFor(() => upgraded.injected.length > 0)
+    check(
+      upgraded.injected[0]?.source?.injectionVersion === 2,
+      `历史里是${label}时补投一条版本 2（插件升级后老会话也跟上）`,
+    )
+  }
 
   // ④ 待投队列里已经有同一份正文（上一轮投了还没被取走）同样按已投处理。
   const pendingCtx = boot()
@@ -1343,8 +1349,8 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   check(lateIndex.includes('web_search'), '晚注册的工具进了索引')
   check(lateAgent.injected.length === 1, '工具晚注册后由「首次产出非空索引」兜底补投一条')
   check(
-    String(lateAgent.injected[0]?.content?.[0]?.text ?? '').includes('- web_search —'),
-    '兜底补投的那条也带着完整清单（不是空壳通知）',
+    String(lateAgent.injected[0]?.source?.discoverable ?? '').includes('web_search'),
+    '兜底补投的那条也带着清单（在 source 里）',
   )
 
   // ⑧ 投递抛错：不穿到宿主事件监听，也不占位死锁——下一步还能重试成功。
