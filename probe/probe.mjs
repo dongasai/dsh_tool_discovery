@@ -5,15 +5,38 @@
  * 不留任何产物：临时目录在 probe/.tmp 下，每次先清空。
  */
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const tmp = join(here, '.tmp')
 rmSync(tmp, { recursive: true, force: true })
 mkdirSync(tmp, { recursive: true })
 process.env.DSH_HOME = join(tmp, 'home')
+
+// 注入标记必须由**宿主的** createUserMessage 构造（本插件可能是 link 安装，模块自身路径下
+// 没有宿主依赖树，只能靠 process.argv[1] 那棵或 profile 那棵）。这里造一棵假宿主依赖树，
+// 并把 argv[1] 指进去，让解析链真的走一遍；构造器里打 `probe-host-` 前缀，
+// 断言最终消息来自它而不是手搓对象。
+const fakeHost = join(tmp, 'fake-host')
+const fakeLlmDir = join(fakeHost, 'node_modules', '@deepseek-ai', 'dsh-llm')
+mkdirSync(fakeLlmDir, { recursive: true })
+writeFileSync(join(fakeLlmDir, 'package.json'), JSON.stringify({
+  name: '@deepseek-ai/dsh-llm',
+  version: '0.0.0-probe',
+  type: 'module',
+  exports: { '.': './index.js' },
+}))
+writeFileSync(join(fakeLlmDir, 'index.js'), [
+  'export const PROBE_HOST = true',
+  'export function createUserMessage(input) {',
+  "  return Object.freeze({ id: `probe-host-${Math.random().toString(36).slice(2)}`, role: 'user', content: input.content, source: input.source })",
+  '}',
+  '',
+].join('\n'))
+process.argv[1] = join(fakeHost, 'index.js')
 
 const { apply } = await import('../index.js')
 
@@ -1124,6 +1147,233 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
 
   rmSync(join(home, 'tool-discovery', 'global.json'), { force: true })
   for (const dir of [ws, wsOpen, wsSwitch]) rmSync(join(dir, '.dsh'), { recursive: true, force: true })
+}
+
+// ---------------------------------------------------------------- 19. 上下文注入标记
+//
+// 索引正文走 systemPrompt.section，GUI 的「上下文注入」列表看不到它（那里只列
+// `user/message` 事件），所以插件另外用 agent.inject 投一条同源标记。
+// 这一段的每一条断言都对应线上踩过/差点踩的坑：
+// ① 常量缺失（`PACKAGE_NAME` 未定义）→ ReferenceError 被吞 → 永远不投；
+// ② source 写法不对 → GUI 里那行不显示成 `plugin:tool-discovery`；
+// ③ 占位即消费 → 一次失败就永久不再投；
+// ④ 恢复会话重复投 → 每次恢复都多一条；
+// ⑤ 关闭自动发现 / 入口被屏蔽时还投 → 说不存在的东西。
+{
+  /** 可断言「投了没有 / 投了几条」的桩 agent。 */
+  function makeInjectAgent(id, options = {}) {
+    return {
+      id,
+      session: {
+        header: { cwd: options.cwd ?? join(tmp, 'ws-none'), seedLength: 0 },
+        events: options.events ?? [],
+        ownEvents() { return this.events },
+      },
+      inbox: options.inbox ?? {},
+      injected: [],
+      inject(message) { this.injected.push(message) },
+    }
+  }
+
+  /**
+   * 取该桩上下文的索引段落求值函数。
+   *
+   * 注入标记的第二个触发点在 `buildIndex`（「首次产出非空索引」兜底）里，
+   * 而 `assemble()` 只跑瀑布、**不求值 systemPrompt 段落**，所以兜底路径必须
+   * 直接调段落正文才能测到（⑦ 里那条「工具晚注册后补投」就是靠它）。
+   * @param {object} ctx - 桩上下文。
+   * @returns {(agent: object) => string}
+   */
+  function indexTextOf(ctx) {
+    const section = ctx.__.sections.find((item) => item.name === 'tool-discovery:index')
+    return (agent) => section.text({ agent })
+  }
+
+  // ① agent/created 就投：赶在第一步之前入队，用户第一条消息就能在 GUI 看到。
+  const ctx = boot({ stepAdmission: true })
+  const agent = makeInjectAgent('s-inject')
+  await emit(ctx, 'agent/created', { agent })
+  await waitFor(() => agent.injected.length > 0)
+  const msg = agent.injected[0]
+  check(agent.injected.length === 1, 'agent/created 后投出恰一条「上下文注入」标记')
+  check(msg?.role === 'user', '标记是 user/message（GUI 的「上下文注入」列表只认这个）')
+  check(msg?.source?.kind === 'plugin:tool-discovery', 'source.kind 是 plugin:tool-discovery（GUI 直接展示这个裸 kind）')
+  check(msg?.source?.plugin === 'tool-discovery', 'source.plugin 用裸插件名，且常量存在（PACKAGE_NAME 未定义会 ReferenceError）')
+  check(msg?.source?.form === undefined, '不声明 form：按不透明体渲染正文，不需要 instructions 的 changes 数组')
+  check(
+    typeof msg?.content?.[0]?.text === 'string' && msg.content[0].text.includes('<available-tools-index>'),
+    '正文点明索引在 system prompt 的哪个段落、怎么用',
+  )
+  check(
+    String(msg?.id ?? '').startsWith('probe-host-'),
+    '消息由宿主的 createUserMessage 构造（link 安装下走 argv[1] 那棵依赖树，不是手搓对象）',
+  )
+
+  // ② 幂等：两个触发点（agent/created 与「首次产出非空索引」兜底）同时在场也只投一条。
+  await emit(ctx, 'agent/created', { agent })
+  await assemble(ctx, agent, schemasOf(ctx))
+  await delay(20)
+  check(agent.injected.length === 1, 'agent/created 与索引兜底两个触发点不会重复投')
+
+  // ③ 恢复会话：会话历史里已经有同 kind 事件 → 不再投第二遍。
+  const resumedCtx = boot()
+  const resumed = makeInjectAgent('s-inject-resume', {
+    events: [{ type: 'user/message', data: { source: { kind: 'plugin:tool-discovery' } } }],
+  })
+  await emit(resumedCtx, 'agent/created', { agent: resumed })
+  indexTextOf(resumedCtx)(resumed)
+  await delay(20)
+  check(resumed.injected.length === 0, '会话历史里已有同 kind 事件 → 恢复会话不再投第二遍')
+
+  // ④ 待投队列里已经有（上一轮投了还没被取走）同样按已投处理。
+  const pendingCtx = boot()
+  const pending = makeInjectAgent('s-inject-pending', {
+    inbox: { nextStep: [{ source: { kind: 'plugin:tool-discovery' } }] },
+  })
+  await emit(pendingCtx, 'agent/created', { agent: pending })
+  await delay(20)
+  check(pending.injected.length === 0, '待投队列里已有同 kind 消息 → 不重复投')
+
+  // ⑤ 关闭自动发现（插件整体退出）：索引段落都不生成，标记也不该投。
+  const offCtx = makeCtx()
+  apply(offCtx, { autoDiscover: false, indexBudgetChars: 2000, summaryChars: 40 })
+  const offAgent = makeInjectAgent('s-inject-off')
+  await emit(offCtx, 'agent/created', { agent: offAgent })
+  indexTextOf(offCtx)(offAgent)
+  await delay(20)
+  check(offAgent.injected.length === 0, '关闭自动发现时不投标记（插件整体退出，没有「索引」可报）')
+
+  // ⑥ 入口工具被屏蔽：索引整段不生成，标记也不该说「已注入索引」。
+  const wsInjectBlock = join(tmp, 'ws-inject-block')
+  mkdirSync(join(wsInjectBlock, '.dsh'), { recursive: true })
+  writeFileSync(
+    join(wsInjectBlock, '.dsh', 'tool-policy.json'),
+    JSON.stringify({ default: [], blocked: ['tool_discovery'] }),
+  )
+  const blockCtx = boot()
+  const blockAgent = makeInjectAgent('s-inject-blocked', { cwd: wsInjectBlock })
+  await emit(blockCtx, 'agent/created', { agent: blockAgent })
+  indexTextOf(blockCtx)(blockAgent)
+  await delay(20)
+  check(blockAgent.injected.length === 0, '入口工具被屏蔽（索引为空）时不投标记')
+
+  // ⑦ 创建那一刻工具还没注册齐（算出 0 个）→ 先不投；工具晚注册后由索引兜底补投。
+  const lateCtx = boot({ tools: [{ name: 'read', description: '读取文件。' }] })
+  const lateAgent = makeInjectAgent('s-inject-late')
+  await emit(lateCtx, 'agent/created', { agent: lateAgent })
+  await delay(20)
+  check(lateAgent.injected.length === 0, '创建时没有可发现工具 → 先不投（不把空索引说成已注入）')
+  lateCtx.__.tools.set('web_search', { name: 'web_search', description: '检索公开网页，返回标题与链接。' })
+  const lateIndex = lateCtx.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent: lateAgent })
+  await waitFor(() => lateAgent.injected.length > 0)
+  check(lateIndex.includes('web_search'), '晚注册的工具进了索引')
+  check(lateAgent.injected.length === 1, '工具晚注册后由「首次产出非空索引」兜底补投一条')
+
+  // ⑧ 投递抛错：不穿到宿主事件监听，也不占位死锁——下一步还能重试成功。
+  const throwCtx = boot()
+  const throwAgent = makeInjectAgent('s-inject-throw')
+  throwAgent.inject = () => { throw new Error('inject boom') }
+  let crashed = false
+  try {
+    await emit(throwCtx, 'agent/created', { agent: throwAgent })
+    await delay(20)
+  } catch {
+    crashed = true
+  }
+  check(!crashed, 'agent.inject 抛错不穿透宿主事件监听（失败开放）')
+  check(throwAgent.injected.length === 0, '投递失败时没有假成功')
+  throwAgent.inject = (message) => throwAgent.injected.push(message)
+  indexTextOf(throwCtx)(throwAgent)
+  await waitFor(() => throwAgent.injected.length > 0)
+  check(throwAgent.injected.length === 1, '投递失败后下一步能重试成功（失败时不占位）')
+
+  // ⑨ 宿主依赖树彻底解析不到 → 不投、不崩、warn 一次。这条只能在**新进程**里测：
+  //    解析结果在进程内被缓存，探针本体已经把假宿主树挂上了。
+  const fallbackScript = join(tmp, 'inject-resolve-fail.mjs')
+  writeFileSync(fallbackScript, [
+    `import { apply } from ${JSON.stringify(pathToFileURL(join(here, '..', 'index.js')).href)}`,
+    'const tools = new Map([',
+    "  ['read', { name: 'read', description: '读取文件。' }],",
+    "  ['web_search', { name: 'web_search', description: '检索公开网页。' }],",
+    '])',
+    'const warns = []',
+    'const sections = []',
+    'const listeners = []',
+    'const ctx = {',
+    "  effect(fn) { const disposer = fn(); return typeof disposer === 'function' ? disposer : () => {} },",
+    '  on(event, handler) { listeners.push({ event, handler }) },',
+    '  tools: {',
+    '    register() { return () => {} },',
+    '    guard() { return () => {} },',
+    '    schemas() { return [...tools.values()] },',
+    '  },',
+    '  systemPrompt: {',
+    '    section(section) { sections.push(section); return () => {} },',
+    '    getSectionOrder() { return 5000 },',
+    '  },',
+    '  agents: { get() {}, list() { return [] } },',
+    '  webServer: { register() { return () => {} } },',
+    '  connection: { requestRejection() {} },',
+    '  workspaceRegistry: { list() { return [] } },',
+    '  logger: { warn(message) { warns.push(String(message)) } },',
+    '  inject() {},',
+    '}',
+    'apply(ctx, { indexBudgetChars: 2000, summaryChars: 40 })',
+    'const agent = {',
+    "  id: 's-inject-no-llm',",
+    '  session: {',
+    "    header: { cwd: process.env.PROBE_CWD, seedLength: 0 },",
+    '    events: [],',
+    '    ownEvents() { return this.events },',
+    '  },',
+    '  inbox: {},',
+    '  injected: [],',
+    '  inject(message) { this.injected.push(message) },',
+    '}',
+    "for (const listener of listeners.filter((item) => item.event === 'agent/created')) await listener.handler({ agent })",
+    "sections.find((item) => item.name === 'tool-discovery:index').text({ agent })",
+    'await new Promise((resolve) => setTimeout(resolve, 150))',
+    "if (agent.injected.length !== 0) { console.error('unexpected-inject'); process.exit(1) }",
+    "if (warns.length !== 1) { console.error('warns=' + warns.length); process.exit(1) }",
+    "console.log('OK')",
+  ].join('\n'))
+  const fallbackRun = spawnSync(process.execPath, [fallbackScript], {
+    cwd: here,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      // 一个没有 profiles/node_modules 的 DSH_HOME：三条解析锚点全部落空。
+      DSH_HOME: join(tmp, 'home-no-profile'),
+      PROBE_CWD: join(tmp, 'ws-none'),
+    },
+  })
+  check(
+    fallbackRun.status === 0 && fallbackRun.stdout.trim() === 'OK',
+    `解析不到宿主 createUserMessage 时不投、不崩、只 warn 一次${fallbackRun.status === 0 ? '' : `（子进程失败：${fallbackRun.stderr.slice(0, 200)}）`}`,
+  )
+}
+
+/**
+ * 睡一会儿（等异步投递落地）。
+ * @param {number} ms - 毫秒。
+ * @returns {Promise<void>}
+ */
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * 轮询等待某个条件成立（异步投递要等 import 落地，固定 sleep 会 flaky）。
+ * @param {() => boolean} predicate - 条件。
+ * @param {number} timeoutMs - 超时上限。
+ * @returns {Promise<void>}
+ */
+async function waitFor(predicate, timeoutMs = 2000) {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('waitFor 超时')
+    await delay(10)
+  }
 }
 
 /**

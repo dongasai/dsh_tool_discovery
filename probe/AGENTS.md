@@ -16,6 +16,7 @@
 | 2026-12-05T03:20:00+08:00 | 发版 v0.3.0（行数口径校正） | 两份探针断言数随 12-04 / 12-05 两次改动落到 176 / 113；「相关文件清单」的**估算**行数（约 680 行）换成实测 `647` 行，与根 `AGENTS.md` 同一份数字对齐 |
 | 2026-12-07T21:50:00+08:00 | 用例段 18 改写为「卸载等效」语义 | `probe.mjs` 176 → **182** 项：原断言「关闭后原本可发现的工具也不进声明」整段反过来——现在它们**直通进声明**；新增「连屏蔽名单写过的 `danger_tool` 也直通」（fixture 的 `blocked` 从 `[]` 改成 `['danger_tool']`，否则那条断言是空跑）、「guard 只拦入口工具」「直通行 `origin=none`」「默认档 `origin=none`」「`counts.discoverable=0`」，以及**关闭态 `buildIndex` 根本不调 `ctx.tools.schemas()`**——这条是补 M3 漏网的：原先只断言「索引为空」，但关闭态桶里已无 `discoverable`，索引顺带就空了，去掉提前返回照样通过（假绿），改用 `schemas` 调用计数才钉得住。`client.mjs` 113 → **126** 项：关闭态从「档位按钮 `disabled`」改为「三档开关、状态药丸、整组按钮**整排不渲染**」，新增「每行/分组头挂 `未参与`」「计数行不报三档」「直通行不挂来源角标」三类断言；原来的「锁住时点档位不改草稿」随按钮消失而删除（探针会 TypeError，已换成「不渲染即不可点」）。九条变异验证全部被抓住 |
 | 2026-12-07T23:05:00+08:00 | 用例段 10 补「tool_discovery 归本插件供应商」 | `probe.mjs` 182 → **185** 项：新增「id 是 `tool-discovery`」「label 是「工具发现」」「id 不等于 `core`」三条（用户报告它被归进「内核」，根因是约定表缺这一行、只能落 `CORE_TOOLS` 兜底）。`client.mjs` 126 → **132** 项：fixture 把 `tool_discovery` 从 `core` 挪到自己的供应商，内核组补一个 `bash` 以保住「混档后提示消失」断言的组内两项前提，随之把行数断言 4→5（四处）、组数断言 3→4（两处），并新增「归工具发现组」「内核组仍存在」两条。四条变异验证全部被抓住 |
+| 2026-12-13T21:20:00+08:00 | 新增用例段 19（上下文注入标记） | `probe.mjs` 185 → **204** 项（+19）：① 造一棵**假宿主依赖树**（`fake-host/node_modules/@deepseek-ai/dsh-llm`，构造器给 id 打 `probe-host-` 前缀）并把 `process.argv[1]` 指进去，让 `createRequire(argv[1])` 那条解析链真的跑一遍——断言最终消息确实来自宿主构造器；② 断言 `source.kind = plugin:tool-discovery` / `source.plugin = tool-discovery` / 不声明 `form` / 正文点明 `<available-tools-index>`（这四条一起钉死历史上「常量未定义 → ReferenceError 被吞 → 永不投」的 bug）；③ 幂等（两个触发点只投一条）；④ 恢复会话历史已有同 kind 不重复投；⑤ 待投队列已有同 kind 不重复投；⑥ 关闭自动发现不投；⑦ 入口工具被屏蔽不投；⑧ 创建时 0 个可发现工具先不投、工具晚注册后由索引兜底补投；⑨ `inject` 抛错不穿透且下一步可重试成功；⑩ 子进程（`spawnSync`，`DSH_HOME` 指向没有 profiles 的空目录）钉住「三条解析锚点全落空 → 不投、不崩、只 warn 一次」。五条变异验证全部被抓住（恢复 `PACKAGE_NAME` / 去掉 `agent/created` 触发 / 失败即占位 / 去掉历史去重 / kind 写错） |
 
 ---
 
@@ -35,7 +36,7 @@
 ## 入口与启动
 
 ```bash
-node probe/probe.mjs      # Host 半边主探针，185 项断言，末尾打印 "probe: 185 项全部通过"
+node probe/probe.mjs      # Host 半边主探针，204 项断言，末尾打印 "probe: 204 项全部通过"
 node probe/client.mjs     # 浏览器半边探针，132 项断言，末尾打印 "client probe: 132 项全部通过"
 node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他」残留
 ```
@@ -62,7 +63,7 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 | `makeProjectionService()` / `makeSession(cwd)` | `probe.mjs` 用例 13 | 最小 session-projection 桩与可 append 事件的桩会话 |
 | `makeCtx(tools)` / `universe()` | `universe.mjs` | 只给面板路由的最小上下文 / 快照+缺省内核工具去重 |
 
-## 测试覆盖（`probe.mjs` 的 18 个用例段）
+## 测试覆盖（`probe.mjs` 的 19 个用例段）
 
 | # | 段 | 覆盖点 |
 | --- | --- | --- |
@@ -84,6 +85,7 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 | 16 | 名单新鲜度（默认可用的真含义） | 「策略晚落盘」：`agent/created` 之后才写工作区策略，下一次 `resolve` 就按新策略算（不吃旧名单）；「注册晚到」：`resolve` 之后才注册的工具，在**同一个** toolSet 的 `view()` 里就可见；`tools/change` 要刷新到 `agents.list()` 里的每个 agent；`list()` 抛异常时失败开放；`dispose` 过的 agent 不因 `tools/change` 被重新收窄 |
 | 17 | 面板工具全集作用域 | 工作区视图只并同工作区的活 agent（跨工作区会话作用域工具双向不泄漏）、显式 `workspacePath` 同结论、全局面板仍并全部活 agent、`list()` 滞后的会话按 `sessionId` 也并进来 |
 | 18 | 关闭自动发现（总开关，**卸载等效**） | 关掉后**所有工具（含此前屏蔽名单里的）都直通进声明**、只有 `tool_discovery` 自己消失、索引段落整段为空**且不枚举工具表**（用 `schemas` 调用计数钉住）、guard 只拦入口工具、数据面开关状态与来源、直通行 `origin=none`、`counts.discoverable=0`、工作区跟随/覆盖全局、插件配置关闭、写入路由带与不带 `autoDiscover` 的落盘语义 |
+| 19 | 上下文注入标记 | `agent/created` 就投一条 `user/message`（`source.kind = plugin:tool-discovery`，由宿主 `createUserMessage` 构造）；两个触发点幂等、恢复会话/待投队列不重复；关闭自动发现与入口屏蔽时不投；`inject` 抛错不穿透且可重试；解析不到宿主构造器时只 warn 一次不投（子进程验证） |
 
 `probe.mjs` 的 `TOOLS` 假表：`read` / `bash` / `web_search` / `mcp__mail__send` / `danger_tool`。
 
@@ -150,7 +152,7 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 
 ## 相关文件清单
 
-- `probe/probe.mjs` — Host 半边主探针（1164 行，185 项断言，18 个用例段）
+- `probe/probe.mjs` — Host 半边主探针（1414 行，204 项断言，19 个用例段）
 - `probe/client.mjs` — 浏览器半边探针（最小 React 桩，688 行 / 132 项断言）
 - `probe/universe.mjs` — 工具全集分组模拟（86 行）
 - `probe/universe-tools.json` — 工具名快照（109 项）

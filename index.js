@@ -95,6 +95,26 @@ const NEVER_DISCOVERABLE = new Set([TOOL_DISCOVERY])
 /** 索引段落在提示词里的名字。 */
 const INDEX_SECTION = 'tool-discovery:index'
 
+/** 投给 GUI 的「上下文注入」标记的 source plugin 名（与 cordis.patch.yml 的插件 id 一致）。 */
+const INJECTION_PLUGIN = 'tool-discovery'
+
+/**
+ * 注入标记的 `source.kind`：宿主的「上下文注入」行**直接展示这个裸 kind**，
+ * 所以写成 `plugin:tool-discovery`，与 `plugin:openviking-memory` 同款命名。
+ */
+const INJECTION_KIND = `plugin:${INJECTION_PLUGIN}`
+
+/**
+ * 注入标记的正文：只说「索引在哪、怎么用」。
+ *
+ * **不写可发现工具个数**：`agent/created` 那一刻插件可能还没注册完，写死一个数字会在
+ * 整个会话里错着；索引段落自己会报「还有 N 个未列出」，不差这一句。
+ */
+const INDEX_ANNOUNCEMENT = [
+  '已为本会话注入可发现工具索引：未默认加载的工具在 system prompt 的 <available-tools-index> 段落里每行一条。',
+  '需要时先调 tool_discovery（query 或 name）确认，再带 activate:true 调一次，工具就会出现在本会话的声明里。',
+].join('')
+
 /** 激活集合的 session projection 键。 */
 const ACTIVATION_KEY = 'tool-discovery:activation'
 
@@ -365,6 +385,13 @@ export function apply(ctx, config = {}) {
     // 再列一遍只会让模型看到一堆「有名字但拿不到」的条目。
     if (policy.bucketOf(TOOL_DISCOVERY) === 'blocked') return ''
     rows.sort((a, b) => a.name.localeCompare(b.name))
+    // 索引确有内容：兜底补一条 GUI 可见的「上下文注入」标记（agent/created 那一刻
+    // 工具可能还没注册齐，当时算出来是 0 个，就等这里补）。
+    try {
+      announceIndex(agent)
+    } catch {
+      /* 可见性标记失败不影响索引本身 */
+    }
 
     const header = [
       '<available-tools-index>',
@@ -463,6 +490,197 @@ export function apply(ctx, config = {}) {
     return result
   })
 
+  // ---------------------------------------------------------------- 上下文注入标记
+
+  /*
+   * 索引正文走 `systemPrompt.section`，宿主把它拼进 system prompt 正文，
+   * **不会出现在 GUI 的「上下文注入」列表里**（那份列表只列 `user/message` 事件）。
+   * 用户判断「有没有注入」看的就是那份列表，所以这里再用 `agent.inject` 投一条同源消息：
+   * 正文只有一句「索引在哪、怎么用」，索引本身仍由段落按当前策略现算——
+   * 不复制索引正文，也就不会两处口径打架。
+   *
+   * 两个触发点共用一个幂等入口 {@link announceIndex}：
+   * 1. `agent/created`：赶在第一步之前入队，用户发的第一条消息就能在 GUI 看到
+   *    （与 OpenViking 记忆插件投启动画像同款时机）；
+   * 2. 首次产出非空索引时兜底：创建那一刻工具还没注册齐（算出来 0 个）时由这里补。
+   *
+   * 去重读**会话历史**（`user/message` 里已有同 kind 的事件），不是只看进程内集合：
+   * 恢复会话 / 重启宿主后不会再投第二遍。
+   */
+
+  /** 进程内快路径：已经投递成功过的 agent。 */
+  const announcedAgents = new WeakSet()
+
+  /** 正在投递中的 agent：同一轮多次组装并发时只投一条。 */
+  const announcingAgents = new WeakSet()
+
+  /** 已经报过「投递失败」的 agent，避免每个 step 刷同一条 warn。 */
+  const announceFailedAgents = new WeakSet()
+
+  /** `createUserMessage` 解析失败的 warn 只报一次（同一进程里解析结果不会变）。 */
+  let createUserMessageWarned = false
+
+  /** 懒解析宿主的 `createUserMessage`（见 {@link resolveCreateUserMessage}）。 */
+  let createUserMessagePromise
+
+  /**
+   * 解析宿主自己的 `createUserMessage`。
+   *
+   * 本插件可能是 `link:` 安装（模块真实路径在仓库目录，不在 profile 的 node_modules 下），
+   * 从模块自身位置 ``import('@deepseek-ai/dsh-llm')`` 会 `ERR_MODULE_NOT_FOUND`；
+   * 所以按三条锚点依次找，**任一路成功就够**：
+   *
+   * 1. 裸 import —— 正常 npm 安装（与 OpenViking 插件同款写法）；
+   * 2. 宿主进程入口（`process.argv[1]`）那棵依赖树 —— 运行中的宿主必然依赖 dsh-llm；
+   * 3. `$DSH_HOME/profiles/node_modules` —— profile 级依赖树（OpenViking 就是从这儿解析到的）。
+   *
+   * 全失败时返回 `null` 并放弃标记：消息的身份/冻结不变量归宿主所有，
+   * 手搓一个「同形状」对象不如不做（v0.3.2 之前就是这么静默丢的）。
+   *
+   * @returns {Promise<((input: object) => object) | null>} 构造器，或 null。
+   */
+  function resolveCreateUserMessage() {
+    if (createUserMessagePromise !== undefined) return createUserMessagePromise
+    createUserMessagePromise = (async () => {
+      try {
+        const mod = await import('@deepseek-ai/dsh-llm')
+        if (typeof mod.createUserMessage === 'function') return mod.createUserMessage
+      } catch {
+        /* link 安装：模块路径下没有宿主依赖树，继续换锚点。 */
+      }
+      try {
+        const { createRequire } = await import('node:module')
+        const { pathToFileURL } = await import('node:url')
+        const anchors = [
+          process.argv[1],
+          join(dshHome(), 'profiles', 'node_modules', 'noop.js'),
+        ]
+        for (const anchor of anchors) {
+          if (typeof anchor !== 'string' || anchor === '') continue
+          try {
+            const resolved = createRequire(anchor).resolve('@deepseek-ai/dsh-llm')
+            const mod = await import(pathToFileURL(resolved).href)
+            if (typeof mod.createUserMessage === 'function') return mod.createUserMessage
+          } catch {
+            /* 换下一个锚点 */
+          }
+        }
+      } catch {
+        /* 拿不到 createRequire 模块也算解析失败 */
+      }
+      return null
+    })()
+    return createUserMessagePromise
+  }
+
+  // 启动期预热：拿到宿主构造器要动态 import，先解析掉，`agent/created` 时就不用等
+  // （用户可能在会话建好后立刻发第一条消息，别让投递晚于第一步的 inbox 取用）。
+  void resolveCreateUserMessage()
+
+  /**
+   * 一条消息是不是本插件投的索引标记。
+   * @param message - 消息对象或 `user/message` 事件数据。
+   * @returns {boolean} 命中 `plugin:tool-discovery` 时为真。
+   */
+  function isIndexAnnouncement(message) {
+    return message?.source?.kind === INJECTION_KIND
+  }
+
+  /**
+   * 会话历史或待投队列里是否已经有索引标记。
+   *
+   * `session.ownEvents()` 与 OpenViking 同款：只算本会话自己的事件，不含 seed/继承前缀；
+   * 老宿主没有这个 API 时退回 `session.events` 并跳过 `header.seedLength`。
+   *
+   * @param agent - 目标 agent。
+   * @returns {boolean}
+   */
+  function hasIndexAnnouncement(agent) {
+    const session = agent?.session
+    let events = []
+    try {
+      events = typeof session?.ownEvents === 'function'
+        ? session.ownEvents()
+        : (session?.events ?? []).slice(session?.header?.seedLength ?? 0)
+    } catch {
+      events = []
+    }
+    if (events.some((event) => event?.type === 'user/message' && isIndexAnnouncement(event.data))) return true
+    const inbox = agent?.inbox
+    return [inbox?.nextTurn, inbox?.nextStep].some((list) => (list ?? []).some(isIndexAnnouncement))
+  }
+
+  /**
+   * 计算当前 agent 的可发现工具数（与 buildIndex 同一套判定），仅用于可见性标记。
+   * @param agent
+   * @returns {number}
+   */
+  function countDiscoverableTools(agent) {
+    if (agent === undefined || agent === null) return 0
+    const policy = policyFor(agent)
+    if (policy.autoDiscover === false) return 0
+    if (policy.bucketOf(TOOL_DISCOVERY) === 'blocked') return 0
+    let schemas
+    try {
+      schemas = ctx.tools.schemas(agent)
+    } catch {
+      return 0
+    }
+    let n = 0
+    for (const schema of schemas) {
+      if (RESERVED.has(schema.name)) continue
+      if (policy.bucketOf(schema.name) === 'discoverable') n++
+    }
+    return n
+  }
+
+  /**
+   * 投一条 GUI 可见的「上下文注入」标记（幂等 + 失败开放）。
+   *
+   * 只在「本会话确实有可发现工具」时才投（`countDiscoverableTools` 与索引同一套判定），
+   * 投递成功后进 {@link announcedAgents}；失败只 warn 一次，下一步还能重试，
+   * 但不影响索引段落 / 准入闸这些真正管用的部分。
+   *
+   * @param agent - 目标 agent。
+   * @returns {void}
+   */
+  function announceIndex(agent) {
+    if (!agent || typeof agent.inject !== 'function') return
+    if (announcedAgents.has(agent) || announcingAgents.has(agent)) return
+    // 构造器已经解析失败过：同一进程里不会再变，别每个 step 都白跑一趟。
+    if (createUserMessageWarned) return
+    if (hasIndexAnnouncement(agent)) {
+      // 恢复会话 / 重启后已经投过：记进快路径，之后连历史都不用再翻。
+      announcedAgents.add(agent)
+      return
+    }
+    announcingAgents.add(agent)
+    void (async () => {
+      try {
+        const createUserMessage = await resolveCreateUserMessage()
+        if (createUserMessage === null) {
+          if (!createUserMessageWarned) {
+            createUserMessageWarned = true
+            ctx.logger?.warn?.('tool-discovery: 解析不到宿主的 @deepseek-ai/dsh-llm，跳过「上下文注入」标记（索引段落本身不受影响）')
+          }
+          return
+        }
+        agent.inject(createUserMessage({
+          content: [{ type: 'text', text: INDEX_ANNOUNCEMENT }],
+          source: { kind: INJECTION_KIND, plugin: INJECTION_PLUGIN },
+        }))
+        announcedAgents.add(agent)
+      } catch (error) {
+        if (!announceFailedAgents.has(agent)) {
+          announceFailedAgents.add(agent)
+          ctx.logger?.warn?.(`tool-discovery: 「上下文注入」标记投递失败（索引段落本身不受影响）: ${String(error)}`)
+        }
+      } finally {
+        announcingAgents.delete(agent)
+      }
+    })()
+  }
+
   // 新 agent（子代理 / teammate）在它自己的第一步 `resolve` 之前把闸门装好，
   // 否则第一次步级准入会拿到没被收窄的全集。
   ctx.on('agent/created', ({ agent }) => {
@@ -470,6 +688,14 @@ export function apply(ctx, config = {}) {
       syncAdmission(agent)
     } catch {
       /* 建闸失败不影响 agent 创建 */
+    }
+    // 赶在第一步之前把注入标记排进待投队列：宿主在第一步的 pre-step 就会取走，
+    // 用户发的第一条消息就能在 GUI 看到。工具此刻可能还没注册齐（算出 0 个），
+    // 那时交给 buildIndex 的兜底触发。
+    try {
+      if (countDiscoverableTools(agent) > 0) announceIndex(agent)
+    } catch {
+      /* 可见性标记失败不影响 agent 创建 */
     }
   })
 
