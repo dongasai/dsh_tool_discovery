@@ -1,6 +1,6 @@
 {
   "name": "@dongasai/dsh-tool-discovery",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "license": "MIT",
   "type": "module",
   "description": "Progressive tool discovery: a per-workspace policy decides which tools the model sees, which are listed in a discoverable-tools catalog, and which are blocked; tool_discovery loads a discovered tool on demand.",
@@ -8,6 +8,9 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/dongasai/dsh_tool_discovery.git"
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.1 <=0.3.0-rc.2"
   },
   "publishConfig": {
     "access": "public",
