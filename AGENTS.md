@@ -430,18 +430,13 @@ ln -s <本仓绝对路径> node_modules/@dongasai/dsh-tool-discovery
 
 发布分两步：首次手动，之后交给 GitHub Actions。
 
-1. 首次（当前 0.3.4 尚未发布）：在仓库目录 `npm publish`，按提示输入 npm 的 2FA OTP。
-2. 在 npm 上登记 Trusted Publisher（包必须已存在）：
-
-   ```bash
-   npm trust github @dongasai/dsh-tool-discovery --file publish.yml \
-     --repo dongasai/dsh_tool_discovery --allow-publish
-   ```
-
-   需要 npm ≥ 11.15.0、账号开启 2FA、对该包有写权限。
-3. 之后发版：改 `package.json` 版本 → commit → 打同名 tag（`vX.Y.Z`）→ push。
-   [.github/workflows/publish.yml](.github/workflows/publish.yml) 会校验 tag 与版本一致、
-   跑完全部探针、再用 OIDC `npm publish --provenance`。不需要 `NPM_TOKEN`，也不需要每次输 OTP。
+- **已完成**：`0.3.4` 于 2026-12-15 手动发布（`npm publish`，无 provenance）；Trusted Publisher 已登记（github / `publish.yml` / `dongasai/dsh_tool_discovery` / permissions `publish, stage publish`，id `bea49d6d-dc77-4d23-a491-d05d2becca8b`）。
+- **以后发版**：改 `package.json` 版本 → commit → 打同名 tag（`vX.Y.Z`）→ push。
+  [.github/workflows/publish.yml](.github/workflows/publish.yml) 会校验 tag 与版本一致、
+  跑完全部探针、再用 OIDC `npm publish --provenance`。不需要 `NPM_TOKEN`，也不需要每次输 OTP。
+- 首次登记用的命令（留档）：
+  `npm trust github @dongasai/dsh-tool-discovery --file publish.yml --repo dongasai/dsh_tool_discovery --allow-publish`；
+  查状态 `npm trust list @dongasai/dsh-tool-discovery`。
 
 工作流只在 `v*` tag 上触发；手动 `workflow_dispatch` 不发版（避免误发 main 上的开发版本）。
 

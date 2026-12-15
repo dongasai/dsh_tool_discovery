@@ -40,7 +40,7 @@ DSH 默认把**所有已注册工具**的完整 schema 交给模型。工具一�
 
 ### 1. 装插件
 
-本包已发布到 npm（`@dongasai/dsh-tool-discovery`），也支持本地路径与 git 源。三种方式任选一种。
+本包已发布到 npm（[`@dongasai/dsh-tool-discovery`](https://www.npmjs.com/package/@dongasai/dsh-tool-discovery)），也支持本地路径与 git 源。三种方式任选一种。
 
 #### 方式一：Web 界面（推荐）
 
