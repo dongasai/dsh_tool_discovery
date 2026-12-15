@@ -32,7 +32,7 @@ DSH 默认把**所有已注册工具**的完整 schema 交给模型。工具一�
 
 **不提供什么**
 
-- 没有 npm registry 装法（本包未发布到 npm）。
+- 已发布到 npm：`dsh plugin --profile web add @dongasai/dsh-tool-discovery@0.3.4`。
 - 没有删除工具、改工具 schema 的能力；只决定「模型能不能看到 / 调用」。
 - 不修改 system prompt，也不额外占用 `runtime-context` 行。
 
@@ -40,7 +40,7 @@ DSH 默认把**所有已注册工具**的完整 schema 交给模型。工具一�
 
 ### 1. 装插件
 
-本包未发布到 npm，只能用本地路径或 git 源安装。三种方式任选一种。
+本包已发布到 npm（`@dongasai/dsh-tool-discovery`），也支持本地路径与 git 源。三种方式任选一种。
 
 #### 方式一：Web 界面（推荐）
 
@@ -52,12 +52,14 @@ DSH Web → 左侧栏**插件** → **添加插件** → 填入本仓库绝对�
 - 装完不点**立即启用**，就只是「装着但没启用」。
 - 侧栏「插件」页才能装和开关；**设置 → 内置插件**里的清单是只读的。
 
-#### 方式二：命令行 · git 源
+#### 方式二：命令行 · npm 或 git 源
 
 ```bash
-dsh plugin --profile web add github:dongasai/dsh_tool_discovery#v0.3.3
+dsh plugin --profile web add @dongasai/dsh-tool-discovery@0.3.4
+# 或 git 源，钉到同一个发布 tag
+dsh plugin --profile web add github:dongasai/dsh_tool_discovery#v0.3.4
 # 或
-dsh plugin --profile web add git+https://github.com/dongasai/dsh_tool_discovery.git#v0.3.3
+dsh plugin --profile web add git+https://github.com/dongasai/dsh_tool_discovery.git#v0.3.4
 ```
 
 装进来的是**副本**，之后改本仓库代码不影响已装副本（想边改边用走方式三）。
@@ -75,7 +77,7 @@ dsh plugin --profile web add link:<本仓库绝对路径>
 1. `--profile` 必填，不写会报 `required option '--profile <name> not specified'`。
 2. 只加依赖、不把 `@dongasai/dsh-tool-discovery` 放进 profile 的 `dsh.profile.bundles`，等于「装了不挂载」。
 3. git spec 必须带 `github:` 或 `git+` 前缀；`git@github.com:...` 这种 scp 写法会被 pnpm 当路径，装出死链。
-4. 钉版本的 tag 必须真实存在；本仓库当前 tag 是 `v0.3.3`，对应 `package.json` 的 `0.3.3`。
+4. 钉版本的 tag 必须真实存在；本仓库当前 tag 是 `v0.3.4`，对应 `package.json` 的 `0.3.4`。
 
 ### 2. 首次配置
 
@@ -363,8 +365,8 @@ Host `inject`：`tools`、`agents`、`webServer`、`connection`、`workspaceRegi
 | 症状 | 原因 | 处置 |
 | --- | --- | --- |
 | 装完面板不出现 | 没点「立即启用」，或没重启宿主，或页面没刷新 | 启用 → 重启 `dsh web` → 刷新页面 |
-| 面板报 `JSON.parse: unexpected end of data` | 0.3.0 上跑 0.3.2 及更早版本：`requestRejection` 已移除，路由 403 空体被当 JSON 解析 | 升级到 0.3.3+ 并重启 |
-| 会话里没有「上下文注入 · tool-discovery」 | 旧版插件在 0.3.0 上调已移除的 `ctx.tools.schemas()`，异常被失败开放吞掉 | 升级到 0.3.3+；面板 `admission.installed` 应为 `true` |
+| 面板报 `JSON.parse: unexpected end of data` | 0.3.0 上跑 0.3.2 及更早版本：`requestRejection` 已移除，路由 403 空体被当 JSON 解析 | 升级到 0.3.4+ 并重启 |
+| 会话里没有「上下文注入 · tool-discovery」 | 旧版插件在 0.3.0 上调已移除的 `ctx.tools.schemas()`，异常被失败开放吞掉 | 升级到 0.3.4+；面板 `admission.installed` 应为 `true` |
 | 模型仍能看到全部工具 | 准入没装上（老宿主降级），或自动发现被关 | 看数据面 `admission.installed`；检查总开关 |
 | 工具整组显示在「其他」 | 插件比本插件加载早，register 拦截没捕到，且约定表缺这一家 | 在 `VENDOR_RULES` 补一行并重启（已覆盖常见插件） |
 | 改了档位、保存后没变化 | 策略下一轮请求才生效；外部手改策略文件没有事件，会晚一步 | 等下一轮 / 重新发一条消息；外部改完可点刷新 |
