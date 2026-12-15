@@ -1,0 +1,45 @@
+name: publish
+
+# 推 v* tag 时发布 npm（Trusted Publishing / OIDC，无需 NPM_TOKEN）。
+# 首次使用前：先在 npmjs.com 上把 0.3.4 手动发布一次，再执行
+#   npm trust github @dongasai/dsh-tool-discovery --file publish.yml \
+#     --repo dongasai/dsh_tool_discovery --allow-publish
+# 之后每个 release 只需：改版本 → commit → 打同名 tag → push。
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Tag must match package.json version
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match package.json version ${version}" >&2
+            exit 1
+          fi
+
+      - name: Run probes
+        run: |
+          node --check index.js
+          node --check client.js
+          node probe/probe.mjs
+          node probe/modern.mjs
+          node probe/client.mjs
+          node probe/universe.mjs
+
+      - name: Publish to npm
+        run: npm publish --provenance --access public

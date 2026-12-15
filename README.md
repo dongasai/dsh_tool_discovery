@@ -454,3 +454,4 @@ HTTP 面三条只读检查（在浏览器控制台或带会话 Cookie 的客户�
 | [probe/probe.mjs](probe/probe.mjs) / [probe/modern.mjs](probe/modern.mjs) / [probe/client.mjs](probe/client.mjs) | 可执行探针 | 提交前跑一遍 |
 | [docs/vs-tool-activator.md](docs/vs-tool-activator.md) | 与 activator 的机制对比 | 考虑同时安装或排查冲突时 |
 | [package.json](package.json) | 版本、bundle / client 声明、发布文件清单 | 发版、改装配声明时 |
+| [.github/workflows/publish.yml](.github/workflows/publish.yml) | 推 `v*` tag 自动发布 npm（Trusted Publishing / OIDC） | 发版、排查 CI 发布失败时 |
