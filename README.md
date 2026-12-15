@@ -14,7 +14,7 @@ DSH 默认把**所有已注册工具**的完整 schema 交给模型。工具一�
 | [AGENTS.md](AGENTS.md) | 给 agent 的维护约束、命令、改动连带项 | 用户用法 |
 | [probe/AGENTS.md](probe/AGENTS.md) | 测试层约定、桩的保真要求、用例分布 | 用户用法 |
 
-> 本仓库暂无独立的 `IMPLEMENTATION.md`；设计取舍与历史原因写在源码注释、`AGENTS.md` 的变更记录以及 [docs/vs-tool-activator.md](docs/vs-tool-activator.md) 里。
+> 本仓库暂无独立的 `IMPLEMENTATION.md`；设计取舍写在源码注释与 [docs/vs-tool-activator.md](docs/vs-tool-activator.md) 里，历史变更看 GitHub 的提交记录。
 
 ## 功能
 
@@ -451,7 +451,7 @@ HTTP 面三条只读检查（在浏览器控制台或带会话 Cookie 的客户�
 | [index.js](index.js) | Host 半边源码 | 改策略、注入、准入、路由时 |
 | [client.js](client.js) | 浏览器半边源码 | 改面板文案、控件、分组时 |
 | [cordis.patch.yml](cordis.patch.yml) | bundle 装配行与默认配置 | 改默认名单、预算、工作区文件名时 |
-| [AGENTS.md](AGENTS.md) | 维护约束与变更记录 | 改代码前确认硬规则与连带项 |
+| [AGENTS.md](AGENTS.md) | 维护约束 | 改代码前确认硬规则与连带项 |
 | [probe/AGENTS.md](probe/AGENTS.md) | 测试层约定 | 加断言、改桩、理解用例分布 |
 | [probe/probe.mjs](probe/probe.mjs) / [probe/modern.mjs](probe/modern.mjs) / [probe/client.mjs](probe/client.mjs) | 可执行探针 | 提交前跑一遍 |
 | [docs/vs-tool-activator.md](docs/vs-tool-activator.md) | 与 activator 的机制对比 | 考虑同时安装或排查冲突时 |
