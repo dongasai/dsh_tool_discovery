@@ -2,15 +2,16 @@
 #
 # 一个 bundle 两半：
 #   - Host 半边（index.js）按「全局 → 工作区 → 会话激活」三层策略，
-#     决定哪些工具进模型声明、哪些只在系统提示词里留一行索引、哪些完全屏蔽；
-#     并注册 tool_discovery 让模型按需加载。
+#     决定哪些工具进模型声明、哪些作为插件上下文消息里的「可发现工具目录」、
+#     哪些完全屏蔽；并注册 tool_discovery 让模型按需加载。
+#     不修改 system prompt：目录在每步 agent/pre-step 以 form: 'catalog' 的
+#     user/message 注入（放在 system prompt 之后，GUI 的「上下文注入」可见）。
 #   - 浏览器半边（client.js）注册右侧栏两个页签：全局管理 / 工作区管理。
 #
 # 只插入一行插件；浏览器半边由 dsh-client-modules 扫描同一行的 dsh.client 得到。
 #
 # 依赖（都在宿主层，同层注入即可解析）：
 #   - tools             ：注册表（schemas/guard）与 tool_discovery 注册
-#   - systemPrompt      ：索引段落与 assemble 瀑布过滤
 #   - agents            ：sessionId → Agent 解析
 #   - webServer         ：面板数据与策略写入路由
 #   - connection        ：信任围栏（requestRejection）
@@ -34,8 +35,9 @@
           - tool_discovery
         blockedTools: []
         # 自动发现总开关的全局底；工作区 .dsh/tool-policy.json 的 autoDiscover 可覆盖它。
-        # 关掉后整套按需发现停用：不生成可发现索引、tool_discovery 本身也从声明里消失。
+        # 关掉后整套按需发现停用：不注入可发现工具目录、tool_discovery 本身也从声明里消失。
         autoDiscover: true
-        indexBudgetChars: 4000
+        # 目录上下文消息的字符预算；默认足够列出当前全部可发现工具 + 一句话摘要。
+        indexBudgetChars: 12000
         summaryChars: 80
         workspacePolicyFile: .dsh/tool-policy.json

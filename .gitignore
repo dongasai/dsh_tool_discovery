@@ -1,2 +1,6 @@
 probe/.tmp/
 .mcp.json
+*.local.md
+/AiWork/
+/.dsh/
+/.agents/

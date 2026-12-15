@@ -3,7 +3,7 @@
  *
  * **工具发现 —— 浏览器半边**：在右侧栏注册两个页签。
  *
- * - 「工具·全局」：管所有工作区都继承的底（默认可用名单、全局屏蔽、索引预算）。
+ * - 「工具·全局」：管所有工作区都继承的底（默认可用名单、全局屏蔽、目录预算）。
  * - 「工具发现·工作区」：只管理当前会话所在工作区的覆盖（追加默认可用 / 追加屏蔽），
  *   页签正文绑定 `sidebar.right.pane.tab` 槽位传入的 `sessionId`，不提供工作区切换。
  *
@@ -52,18 +52,18 @@
    * 所有已注册工具都完整进声明，连此前写进屏蔽名单的名字也直通；
    * 唯一消失的是本插件自己的入口 `tool_discovery`。
    */
-  const AUTO_DISCOVER_HINT = '关闭后本插件整体退出，等价于没装它：不再生成可发现索引、'
+  const AUTO_DISCOVER_HINT = '关闭后本插件整体退出，等价于没装它：不再注入可发现工具目录、'
     + '不再对任何工具做档位处理（所有已注册工具都完整进声明，含你此前屏蔽过的），'
     + '只有 tool_discovery 自己随之消失'
 
   /**
-   * 「注入消耗」提示的 tooltip：讲清粗估口径，以及两段都在每轮请求里。
+   * 「注入消耗」提示的 tooltip：讲清粗估口径与目录上下文消息的形态。
    *
    * 口径必须写明是粗估——不同模型分词器差异不小，面板给的是量级参考。
    */
   const INJECTION_COST_HINT = '粗估口径：中文约 1.5 字/token，英文与符号约 4 字符/token，仅作量级参考。'
-    + '「完整清单」是会话里的上下文注入标记（每个会话只投一次，但每轮都会随历史重发）；'
-    + '「提示词段落」每步现算、受 indexBudgetChars 截断。两者都计入每轮请求的固定开销。'
+    + '可发现工具目录以插件上下文消息注入会话历史（放在 system prompt 之后，不修改 system prompt），'
+    + '每次请求都会随历史重发，受 indexBudgetChars 截断。'
 
   /** 字符数的人类可读写法。 */
   const formatChars = (chars) => (chars < 1000 ? `${chars} 字` : `${(chars / 1000).toFixed(1)} KB`)
@@ -81,13 +81,13 @@
    *
    * 文案按「模型能拿到什么」来写，而不是内部枚举名：
    * - 默认可用：完整定义进声明，模型可直接调用；
-   * - 可发现：不进声明，只在系统提示词的索引里留一行摘要，调 tool_discovery 激活后才可用；
-   * - 屏蔽：不注入提示词（声明与索引里都没有它），模型看不到也调不到。
+   * - 可发现：不进声明，只在插件上下文消息的可发现工具目录里列出（名字 + 说明），调 tool_discovery 激活后才可用；
+   * - 屏蔽：不注入目录（声明与上下文里都没有它），模型看不到也调不到。
    */
   const BUCKETS = [
     { id: 'default', label: '默认可用', hint: '完整定义进声明，模型可直接调用' },
-    { id: 'discoverable', label: '可发现', hint: '不进声明，只在提示词索引里留一行摘要；调 tool_discovery 激活后才可用' },
-    { id: 'blocked', label: '屏蔽', hint: '不注入提示词：声明与索引里都没有它，模型看不到也调不到' },
+    { id: 'discoverable', label: '可发现', hint: '不进声明，只在插件上下文消息的可发现工具目录里列出（名字 + 说明）；调 tool_discovery 激活后才可用' },
+    { id: 'blocked', label: '屏蔽', hint: '不注入目录：声明与上下文里都没有它，模型看不到也调不到' },
   ]
 
   /**
@@ -277,7 +277,7 @@
           fontSize: '12px', padding: '3px 12px', borderRadius: '999px', cursor: 'pointer', flex: 'none',
           border: '1px solid transparent', background: 'transparent', color: 'inherit', opacity: 0.5,
         },
-        /** 自动发现已关闭时的提示条：整段索引与发现入口都没了，别让用户以为是坏了。 */
+        /** 自动发现已关闭时的提示条：整段目录与发现入口都没了，别让用户以为是坏了。 */
         autoOff: {
           margin: '0', padding: '8px 10px', borderRadius: '6px', fontSize: '13px', lineHeight: 1.6,
           border: '1px solid var(--dsw-alias-state-error-primary, rgba(220,80,80,.8))',
@@ -491,7 +491,7 @@
           /** 供应商展示顺序：与 Host 半边 VENDOR_RULES 表同序，未知供应商排后。 */
           const VENDOR_ORDER = [
             'core', 'tool-discovery', 'web', 'web-search-free', 'gitea-task-issues', 'sidebar-terminal',
-            'cron', 'debug-web', 'setting-pro', 'qbittorrent', 'mcp-resources', 'cordis', 'teams',
+            'cron', 'debug-web', 'setting-pro', 'sg-mem-client', 'qbittorrent', 'mcp-resources', 'cordis', 'teams',
             'subagent', 'schedule', 'goal',
           ]
           const groupRank = (id) => {
@@ -617,7 +617,7 @@
               h('span', { style: S.switchState, title: AUTO_DISCOVER_HINT },
                 autoOff
                   ? `已关闭（${autoOriginText}）：本插件整体退出，工具全部完整进声明，仅入口工具消失`
-                  : '开启中：可发现工具在提示词索引里留一行，调 tool_discovery 激活'),
+                  : '开启中：可发现工具在插件上下文消息的目录里列出，调 tool_discovery 激活'),
               h('button', {
                 type: 'button',
                 style: autoOff ? S.switchOn : S.switchOff,
@@ -626,25 +626,24 @@
                 // 草稿存的是「开启」语义：当前是关的就写 true，当前开的写 false。
                 onClick: () => setAutoDraft(autoOff),
               }, autoOff ? '已关闭' : '已开启')),
-            // 注入消耗（粗估）：让用户一眼看到这套索引大概占多少上下文。
+            // 注入消耗（粗估）：让用户一眼看到可发现目录大概占多少上下文。
             // 数据面没这个字段（老 Host）时不渲染，避免面板比 Host 新时报错。
             data.injection === undefined
               ? null
               : h('p', { style: S.cost, title: INJECTION_COST_HINT },
                 data.injection.available === false
-                  ? '注入消耗：当前没有可发现工具，提示词里不注入索引。'
-                  : `注入消耗（粗估）：提示词段落 ${formatChars(data.injection.section?.chars ?? 0)} · ≈${formatTokens(data.injection.section?.approxTokens ?? 0)} tokens`
+                  ? '注入消耗：当前没有可发现工具，上下文里不注入目录。'
+                  : `注入消耗（粗估）：可发现工具目录 ${formatChars(data.injection.catalog?.chars ?? 0)} · ≈${formatTokens(data.injection.catalog?.approxTokens ?? 0)} tokens/轮`
                     + (data.injection.truncated === true
-                      ? `（已按 indexBudgetChars 截断，只列 ${data.injection.section?.tools ?? 0}/${data.injection.tools ?? 0} 个）`
+                      ? `（已按 indexBudgetChars 截断，只列 ${data.injection.catalog?.tools ?? 0}/${data.injection.tools ?? 0} 个）`
                       : '')
-                    + ` + 注入正文 ${formatChars(data.injection.message?.chars ?? 0)} · ≈${formatTokens(data.injection.message?.approxTokens ?? 0)} tokens`
-                    + `；合计 ≈${formatTokens(data.injection.totalApproxTokens ?? 0)} tokens/轮。`
-                    + `完整清单（${data.injection.guiList?.tools ?? 0} 个名字）只放在 source 字段里供这里查看，不进模型上下文`),
+                    + `；插件上下文消息，放在 system prompt 之后，随会话历史每轮重发。`
+                    + `GUI 展开的条目与模型读到的正文同源（${data.injection.catalog?.tools ?? 0} 个）`),
             autoOff
               ? h('p', { style: S.autoOff, role: 'status' },
                 '自动发现已关闭：本插件整体退出，等价于没装它——所有已注册工具都完整进声明'
                 + '（含你此前屏蔽过的名字，关闭期间本插件不再收窄任何工具），'
-                + '提示词里也不再有可发现工具索引；只有 tool_discovery 自己随之消失。'
+                + '上下文里也不再注入可发现工具目录；只有 tool_discovery 自己随之消失。'
                 // 下面这句说的是**列表此刻的形态**，所以要跟 rowsLocked（数据面）而不是 autoOff
                 // （草稿）对齐：只拨开关还没保存时列表照旧可编辑，别在提示条里先把它说死。
                 + (rowsLocked

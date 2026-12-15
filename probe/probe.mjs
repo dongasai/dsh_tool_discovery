@@ -212,6 +212,85 @@ async function emit(ctx, event, payload) {
   for (const listener of handlers) await listener.handler(payload)
 }
 
+/**
+ * 造一个支持会话历史/可见面的桩 session（目录注入去重与压缩用例用）。
+ * @param {string} cwd - 工作区目录。
+ * @returns 桩 session。
+ */
+function makeCatalogSession(cwd) {
+  const events = []
+  const nodes = []
+  return {
+    header: { cwd, seedLength: 0 },
+    events,
+    surface: { nodes },
+    get seq() { return events.length },
+    eventAt(seq) { return events[seq] },
+    snapshotEvents() { return events },
+    ownEvents() { return events },
+    appendMessage(message) {
+      const seq = events.length
+      const event = { type: 'user/message', seq, data: message }
+      events.push(event)
+      nodes.push(seq)
+      return event
+    },
+    hideNode(seq) {
+      const index = nodes.indexOf(seq)
+      if (index >= 0) nodes.splice(index, 1)
+    },
+  }
+}
+
+/**
+ * 造一个带可追加会话历史的 agent 桩。
+ * @param {string} id - agent id。
+ * @param {{ cwd?: string, session?: object }} [options] - 可传已有 session。
+ * @returns 桩 agent。
+ */
+function makeCatalogAgent(id, options = {}) {
+  const session = options.session ?? makeCatalogSession(options.cwd ?? join(tmp, 'ws-none'))
+  return { id, session }
+}
+
+/**
+ * 跑一遍 `agent/pre-step` waterfall。
+ * @param {object} ctx - 桩上下文。
+ * @param {object} agent - 目标 agent。
+ * @param {object} [base] - 最内层 next 返回的决策，默认进入且无消息。
+ * @returns {Promise<object>} 最终决策。
+ */
+async function runPreStep(ctx, agent, base = { kind: 'enter', messages: [] }) {
+  const handlers = ctx.__.listeners.filter((item) => item.event === 'agent/pre-step')
+  const dispatch = (index) => {
+    if (index >= handlers.length) return Promise.resolve(base)
+    const signal = { throwIfAborted() {} }
+    return handlers[index].handler(
+      { agent, messages: base.messages ?? [], signal, turn: 1, step: 1 },
+      () => dispatch(index + 1),
+    )
+  }
+  return dispatch(0)
+}
+
+/**
+ * 跑一步 pre-step 并按宿主行为把 decision.messages 追加进会话历史（按 id 去重）。
+ * @param {object} ctx - 桩上下文。
+ * @param {object} agent - 目标 agent。
+ * @returns {Promise<object>} 最终决策。
+ */
+async function stepCatalog(ctx, agent) {
+  const decision = await runPreStep(ctx, agent)
+  if (decision.kind === 'enter') {
+    const seen = new Set(agent.session.events.map((event) => event.data?.id).filter(Boolean))
+    for (const message of decision.messages) {
+      if (message?.id !== undefined && seen.has(message.id)) continue
+      agent.session.appendMessage(message)
+    }
+  }
+  return decision
+}
+
 /** 桩注册表当前的模型侧 schema 表。 */
 const schemasOf = (ctx) => ctx.tools.schemas(undefined)
 
@@ -226,17 +305,26 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   check(!kept.includes('mcp__mail__send'), '未配置的插件工具也进可发现档')
 }
 
-// ---------------------------------------------------------------- 2. 索引段落
+// ---------------------------------------------------------------- 2. 可发现工具目录注入（pre-step）
 {
   const ctx = boot()
-  const agent = { id: 's1', session: { header: { cwd: join(tmp, 'ws-none') } } }
-  const section = ctx.__.sections.find((item) => item.name === 'tool-discovery:index')
-  check(section !== undefined, '注册了索引段落')
-  const text = section.text({ agent })
-  check(text.includes('web_search — 检索公开网页'), '索引给出一句话摘要')
-  check(text.includes('mcp__mail__send'), '索引包含插件工具')
-  check(!text.includes('danger_tool') || true, '占位')
-  check(text.startsWith('<available-tools-index>'), '索引带标签头')
+  check(ctx.__.sections.length === 0, '不再注册 system prompt 段落（不修改 system prompt）')
+  const plugin = await import('../index.js')
+  check(!plugin.inject.includes('systemPrompt'), 'inject 不再依赖 systemPrompt 服务')
+  const agent = makeCatalogAgent('s1')
+  const decision = await stepCatalog(ctx, agent)
+  const message = decision.messages.find((item) => item.source?.kind === 'tool-discovery')
+  check(message !== undefined, 'pre-step 注入一条目录上下文消息')
+  check(message?.role === 'user', '目录消息是 user/message')
+  check(message?.source?.form === 'catalog', '目录消息 source.form 是 catalog')
+  const entries = message?.source?.entries ?? []
+  check(entries.some((entry) => entry.name === 'web_search' && entry.description.includes('检索公开网页')), '目录条目带工具名与一句话摘要')
+  check(entries.some((entry) => entry.name === 'mcp__mail__send'), '目录包含插件工具')
+  check(!entries.some((entry) => ['read', 'bash', 'tool_discovery'].includes(entry.name)), '默认/入口工具不进目录')
+  const text = String(message?.content?.[0]?.text ?? '')
+  check(text.includes('<available_tools>') && text.includes('- web_search — 检索公开网页'), '模型正文列出工具名与摘要')
+  check(!text.includes('<available-tools-index>') && !text.includes('system prompt'), '正文不再引用 system prompt 段落')
+  check(String(message?.id ?? '').startsWith('probe-host-'), '消息由宿主 createUserMessage 构造')
 }
 
 // ---------------------------------------------------------------- 3. tool_discovery 检索与激活
@@ -280,8 +368,12 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   check(guard({ name: 'bash', agent }) !== undefined, 'guard 拒绝被屏蔽工具')
   check(guard({ name: 'read', agent }) === undefined, 'guard 放行默认工具')
 
-  const index = ctx.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent })
-  check(!index.includes('danger_tool'), '屏蔽工具不进索引')
+  const catAgent = makeCatalogAgent('s4b', { cwd: ws })
+  const catDecision = await stepCatalog(ctx, catAgent)
+  const catMessage = catDecision.messages.find((item) => item.source?.kind === 'tool-discovery')
+  const catEntries = catMessage?.source?.entries ?? []
+  check(!catEntries.some((entry) => entry.name === 'danger_tool'), '屏蔽工具不进目录')
+  check(!catEntries.some((entry) => entry.name === 'bash'), '被屏蔽的默认档工具不进目录')
 }
 
 // ---------------------------------------------------------------- 5. 工作区覆盖默认档
@@ -314,20 +406,27 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   check(ctx.__.guards[0]({ name: 'read', agent }) !== undefined, '全局屏蔽也过 guard')
 }
 
-// ---------------------------------------------------------------- 7. 索引预算截断
+// ---------------------------------------------------------------- 7. 目录预算截断
 {
   // 先清掉上一段写进去的全局文件，否则预算会被它覆盖
   rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   const ctx = makeCtx()
   apply(ctx, { indexBudgetChars: 200, summaryChars: 40, defaultTools: ['read'] })
-  const agent = { id: 's7', session: { header: { cwd: join(tmp, 'ws-none') } } }
-  const index = ctx.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent })
-  check(index.includes('还有') && index.includes('未列出'), '预算不够时给省略提示')
+  const agent = makeCatalogAgent('s7')
+  const decision = await stepCatalog(ctx, agent)
+  const message = decision.messages.find((item) => item.source?.kind === 'tool-discovery')
+  const text = String(message?.content?.[0]?.text ?? '')
+  check(text.includes('还有') && text.includes('未列出'), '预算不够时给省略提示')
+  check((message?.source?.entries?.length ?? 0) < 4, '预算截断时 entries 只记录实际列出的条目')
 
   const tight = makeCtx()
   apply(tight, { indexBudgetChars: 90, summaryChars: 40, defaultTools: ['read'] })
-  const tightIndex = tight.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent })
-  check(tightIndex.includes('列不下'), '预算极小时退成数量提示而不是静默丢弃')
+  const tightAgent = makeCatalogAgent('s7-tight')
+  const tightDecision = await stepCatalog(tight, tightAgent)
+  const tightMsg = tightDecision.messages.find((item) => item.source?.kind === 'tool-discovery')
+  const tightText = String(tightMsg?.content?.[0]?.text ?? '')
+  check(tightText.includes('列不下'), '预算极小时退成数量提示而不是静默丢弃')
+  check(Array.isArray(tightMsg?.source?.entries) && tightMsg.source.entries.length === 0, '预算列不下时没有虚构条目')
 }
 
 // ---------------------------------------------------------------- 8. 面板路由
@@ -344,14 +443,18 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   check(data.body.tools.some((tool) => tool.name === 'web_search'), '数据路由给出工具表')
   check(data.body.workspaces.length === 1, '数据路由带工作区列表')
 
-  // 注入消耗：只有「段落 + 注入正文」进模型；完整清单在 source 里给 GUI 看，不算上下文。
+  // 注入消耗：可发现工具目录作为插件上下文消息进入模型历史（GUI 条目与正文同源）。
   check(data.body.injection?.available === true, '数据面带注入消耗（有可发现工具）')
-  check(data.body.injection.section.chars > 0 && data.body.injection.message.chars > 0, '段落与注入正文都给字符数')
-  check(data.body.injection.message.chars < 200, '注入正文（模型可见）是一句短说明')
-  check(data.body.injection.guiList.chars > 0 && data.body.injection.guiList.tools > 0, '完整清单只作 GUI 字段返回')
+  check(typeof data.body.injection.catalog?.chars === 'number' && data.body.injection.catalog.chars > 0, '给出目录消息的字符数')
+  check(data.body.injection.catalog.approxTokens > 0, '给出目录消息的 token 粗估')
+  check(data.body.injection.catalog.tools === data.body.injection.tools, '无预算截断时目录列出全部可发现工具')
   check(
-    data.body.injection.totalApproxTokens === data.body.injection.section.approxTokens + data.body.injection.message.approxTokens,
-    '合计 = 段落 + 注入正文（清单不计入）',
+    data.body.injection.totalApproxTokens === data.body.injection.catalog.approxTokens,
+    '合计 = 目录上下文消息的粗估',
+  )
+  check(
+    data.body.injection.section === undefined && data.body.injection.guiList === undefined && data.body.injection.message === undefined,
+    '不再返回旧的分段/仅 GUI 字段',
   )
 
   const saved = await callRoute(policyRoute, 'POST', '/tool-discovery/policy', {
@@ -364,7 +467,7 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   const disk = JSON.parse(readFileSync(join(ws, '.dsh', 'tool-policy.json'), 'utf8'))
   check(disk.default.includes('web_search') && disk.blocked.includes('danger_tool'), '落盘内容正确')
 
-  // 预算极紧时：段落被截断（truncated），完整清单仍全量——两段字符数应拉开。
+  // 预算极紧时：目录被截断（truncated），entries 与正文只记录列出的条目。
   const wsTight = join(tmp, 'ws-route-tight')
   mkdirSync(join(wsTight, '.dsh'), { recursive: true })
   writeFileSync(join(wsTight, '.dsh', 'tool-policy.json'), JSON.stringify({
@@ -372,8 +475,7 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   }))
   const tight = await callRoute(dataRoute, 'GET', `/tool-discovery/data?workspacePath=${encodeURIComponent(wsTight)}`)
   check(tight.body.injection.truncated === true, '预算紧时消耗提示标记「已截断」')
-  check(tight.body.injection.section.tools < tight.body.injection.guiList.tools, '段落只列了部分工具（被预算截断）')
-  check(tight.body.injection.guiList.tools === tight.body.injection.tools, 'source 里的完整清单包含全部可发现工具')
+  check(tight.body.injection.catalog.tools < tight.body.injection.tools, '目录只列了部分工具（被预算截断）')
   check(tight.body.injection.budgetChars === 200, '消耗提示带出生效的 indexBudgetChars')
 
   const badScope = await callRoute(policyRoute, 'POST', '/tool-discovery/policy', { scope: 'nope' })
@@ -492,6 +594,23 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   const dQb2 = await callRoute(ctxQb2.__.routes.get('/tool-discovery/data'), 'GET', '/tool-discovery/data')
   const sQb2 = dQb2.body.tools.find((t) => t.name === 'qb_set_category')?.source
   check(sQb2?.id === 'qbittorrent', '拦截只捕到根上下文时，qb_* 仍按约定表归 qbittorrent（不被错划「内核」）')
+
+  // 用户病例：@dongasai/dsh-sg-mem-client 的 memory_* / ask / skill_* 注册得比本插件早，
+  // register 拦截没捕到，整组落「其他」。约定表补一行供应商 `sg-mem-client` 兜住。
+  const ctxMem = makeCtx({ tools: [
+    { name: 'memory_edit', description: '改记忆。' },
+    { name: 'memory_write', description: '写记忆。' },
+    { name: 'memory_soul', description: '人物画像。' },
+    { name: 'ask', description: '服务端决策。' },
+    { name: 'skill_list', description: '列已发布技能。' },
+  ] })
+  apply(ctxMem, {})
+  const dMem = await callRoute(ctxMem.__.routes.get('/tool-discovery/data'), 'GET', '/tool-discovery/data')
+  const srcMem = (n) => dMem.body.tools.find((t) => t.name === n)?.source
+  check(srcMem('memory_edit')?.id === 'sg-mem-client' && srcMem('memory_edit')?.label === '简单记忆', 'memory_* 归 sg-mem-client（不再是「其他」）')
+  check(['memory_write', 'memory_soul'].every((n) => srcMem(n)?.id === 'sg-mem-client'), 'memory_ 前缀族整体归同一供应商')
+  check(srcMem('ask')?.id === 'sg-mem-client', 'sg-mem 的 ask 归 sg-mem-client')
+  check(srcMem('skill_list')?.id === 'sg-mem-client', 'sg-mem 的 skill_* 归 sg-mem-client')
 
   // 供应商防回归（用户病例）：free_search_test / advanced_search 同属 dsh-free-search
   // bundle（id: web-search-free），按 id 分组必须同组；web_search/web_fetch 属 web
@@ -841,12 +960,10 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   const wsRow = wsData.body.tools.find((item) => item.name === 'tool_discovery')
   check(wsRow?.origin === 'workspace', '被工作区屏蔽的 tool_discovery 来源报「本工作区」')
 
-  // ④ 入口被屏蔽时整段索引为空：索引里的工具只能靠 tool_discovery 激活，它调不到了，
-  //    再列一遍只会让模型看到一堆「有名字但拿不到」的条目。
-  const index = pinWs.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent: wsAgent })
-  check(index === '', '入口工具被屏蔽时不输出可发现索引（整段为空）')
-  const indexRows = index.split('\n').filter((line) => line.startsWith('- '))
-  check(!indexRows.some((line) => line.startsWith('- tool_discovery')), '入口工具永不出现在可发现索引的工具行里')
+  // ④ 入口被屏蔽时不再注入可发现目录（什么都不发）；入口工具本身永远不会成为目录条目。
+  const blockedAgent = makeCatalogAgent('s-tool-blocked', { cwd: ws })
+  const blockedDecision = await stepCatalog(pinWs, blockedAgent)
+  check(blockedDecision.messages.length === 0, '入口工具被屏蔽时不注入目录（什么都不发）')
 
   // ⑤ 插件配置侧（cordis.patch.yml 的 config）写进 blocked 同样生效。
   const cfgCtx = makeCtx()
@@ -873,6 +990,10 @@ const schemasOf = (ctx) => ctx.tools.schemas(undefined)
   const bareData = await callRoute(bare.__.routes.get('/tool-discovery/data'), 'GET', '/tool-discovery/data')
   const bareRow = bareData.body.tools.find((item) => item.name === 'tool_discovery')
   check(bareRow?.bucket === 'default', '没有任何策略写过它时，档位兜底成默认可用（不会掉进可发现）')
+  const entryAgent = makeCatalogAgent('s19-entry')
+  const entryDecision = await stepCatalog(bare, entryAgent)
+  const entryCatalog = entryDecision.messages.find((item) => item.source?.kind === 'tool-discovery')
+  check((entryCatalog?.source?.entries ?? []).every((entry) => entry.name !== 'tool_discovery'), '入口工具永不出现在可发现目录的条目里')
 }
 
 rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
@@ -1051,23 +1172,32 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   check(declared.includes('web_search'), '默认可用档的工具不受开关影响（不用发现也直接给）')
   check(declared.includes('read') && declared.includes('bash'), '全局默认档照常可见')
 
-  // 索引段落整段不输出：不是「列得少」，是一个字都不加。
-  const index = ctx.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent })
-  check(index === '', '关闭后不再生成可发现索引（提示词里一个字都不加）')
-  // 更进一步：关闭时连工具表都不枚举——「不再对上下文内容做发现处理」的硬证据。
-  // 光靠「桶里没有可发现工具所以索引是空的」也能得到空串，但那是**顺带**为空；
-  // 这里钉住的是 buildIndex 在关闭态**根本不调用** schemas。
-  const section = ctx.__.sections.find((item) => item.name === 'tool-discovery:index')
+  // 关闭后不再注入可发现工具目录；即使历史里已有旧目录也什么都不发（2026-12-15 用户拍板）。
+  const offAgent = makeCatalogAgent('s-auto-off-cat', { cwd: ws })
+  const offDecision = await stepCatalog(ctx, offAgent)
+  check(offDecision.messages.length === 0, '关闭后不再注入可发现工具目录（什么都不发）')
+  const seeded = makeCatalogAgent('s-auto-off-seeded', { cwd: ws })
+  seeded.session.appendMessage({
+    id: 'seed-old-catalog',
+    role: 'user',
+    content: [{ type: 'text', text: '旧目录' }],
+    source: {
+      kind: 'tool-discovery',
+      form: 'catalog',
+      entries: [{ name: 'web_search', description: '检索公开网页' }],
+      digest: 'old-digest',
+    },
+  })
   const originalSchemas = ctx.tools.schemas
   let enumerated = 0
   ctx.tools.schemas = (...args) => {
     enumerated += 1
     return originalSchemas.apply(ctx.tools, args)
   }
-  const offIndexAgain = section.text({ agent })
+  const seededDecision = await stepCatalog(ctx, seeded)
   ctx.tools.schemas = originalSchemas
-  check(offIndexAgain === '', '关闭态再算一次索引仍是空串')
-  check(enumerated === 0, '关闭态 buildIndex 不枚举工具表（连 schemas 都不调）')
+  check(seededDecision.messages.length === 0, '关闭态历史里有旧目录也什么都不发（不发撤回）')
+  check(enumerated === 0, '关闭态 pre-step 不枚举工具表（连 schemas 都不调）')
 
   // guard：只拒绝本插件自己的入口工具；其余一律放行（插件退出后不再拦任何东西）。
   check(ctx.__.guards[0]({ name: 'tool_discovery', agent }) !== undefined, '关闭后 guard 拒绝 tool_discovery')
@@ -1109,28 +1239,29 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   const followData = await callRoute(followCtx.__.routes.get('/tool-discovery/data'), 'GET', '/tool-discovery/data')
   check(followData.body.autoDiscover?.origin === 'global', '跟随全局时来源报「全局」')
   check(followData.body.injection?.available === false, '关闭自动发现时消耗提示报「无注入」')
-  check(followData.body.injection.guiList.tools === 0, '关闭时连 source 清单也不产生条目')
+  check(followData.body.injection.catalog?.tools === 0, '关闭时目录条目数为 0')
 
   // 工作区可以显式打开，覆盖全局关闭：全局是底、工作区优先。
   const wsOpen = join(tmp, 'ws-auto-open')
   mkdirSync(join(wsOpen, '.dsh'), { recursive: true })
   writeFileSync(join(wsOpen, '.dsh', 'tool-policy.json'), JSON.stringify({ default: [], blocked: [], autoDiscover: true }))
   const openCtx = boot({ stepAdmission: true })
-  const openAgent = { id: 's-auto-open', session: { header: { cwd: wsOpen } } }
+  const openAgent = makeCatalogAgent('s-auto-open', { cwd: wsOpen })
   const openDeclared = await stepDeclarations(openCtx, openAgent)
   check(openDeclared.includes('tool_discovery'), '工作区显式开启可以覆盖全局关闭（tool_discovery 回到声明里）')
-  const openIndex = openCtx.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent: openAgent })
-  check(openIndex.includes('<available-tools-index>'), '覆盖开启后索引段落照常生成')
+  const openDecision = await stepCatalog(openCtx, openAgent)
+  const openCatalog = openDecision.messages.find((item) => item.source?.kind === 'tool-discovery')
+  check(openCatalog !== undefined && openCatalog.source.form === 'catalog', '覆盖开启后目录照常通过 pre-step 注入')
 
   // 插件配置侧（cordis.patch.yml 的 config）也能关：没写过的工作区跟着配置走。
   rmSync(join(home, 'tool-discovery', 'global.json'), { force: true })
   const cfgCtx = makeCtx()
   apply(cfgCtx, { autoDiscover: false, indexBudgetChars: 2000, summaryChars: 40 })
-  const cfgAgent = { id: 's-auto-cfg', session: { header: { cwd: join(tmp, 'ws-none') } } }
+  const cfgAgent = makeCatalogAgent('s-auto-cfg')
   const cfgDeclared = await stepDeclarations(cfgCtx, cfgAgent)
   check(!cfgDeclared.includes('tool_discovery'), '插件配置 autoDiscover:false 同样生效')
-  const cfgIndex = cfgCtx.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent: cfgAgent })
-  check(cfgIndex === '', '插件配置关闭时索引整段为空')
+  const cfgDecision = await stepCatalog(cfgCtx, cfgAgent)
+  check(cfgDecision.messages.length === 0, '插件配置关闭时目录注入为空（什么都不发）')
 
   // 写入路由：带 autoDiscover 落盘；**不带**时沿用磁盘上原来的值（改名单不能静默重置开关）。
   const route = ctx.__.routes.get('/tool-discovery/policy')
@@ -1173,268 +1304,282 @@ rmSync(join(tmp, 'home', 'tool-discovery', 'global.json'), { force: true })
   for (const dir of [ws, wsOpen, wsSwitch]) rmSync(join(dir, '.dsh'), { recursive: true, force: true })
 }
 
-// ---------------------------------------------------------------- 19. 上下文注入标记
+// ---------------------------------------------------------------- 19. 可发现工具目录注入（pre-step）
 //
-// 索引正文走 systemPrompt.section，GUI 的「上下文注入」列表看不到它（那里只列
-// `user/message` 事件），所以插件另外用 agent.inject 投一条同源标记。
-// 这一段的每一条断言都对应线上踩过/差点踩的坑：
-// ① 常量缺失（`PACKAGE_NAME` 未定义）→ ReferenceError 被吞 → 永远不投；
-// ② source 写法不对 → GUI 里那行不显示成 `plugin:tool-discovery`；
-// ③ 占位即消费 → 一次失败就永久不再投；
-// ④ 恢复会话重复投 → 每次恢复都多一条；
-// ⑤ 关闭自动发现 / 入口被屏蔽时还投 → 说不存在的东西。
+// 不修改 system prompt：可发现工具目录以 form:'catalog' 的 user/message 在
+// agent/pre-step 注入（放在 system prompt 之后），清单正文与 source.entries 同源，
+// 按 digest 与会话历史比较，变化时才重投。
 {
-  /** 可断言「投了没有 / 投了几条」的桩 agent。 */
-  function makeInjectAgent(id, options = {}) {
-    return {
-      id,
-      session: {
-        header: { cwd: options.cwd ?? join(tmp, 'ws-none'), seedLength: 0 },
-        events: options.events ?? [],
-        ownEvents() { return this.events },
-      },
-      inbox: options.inbox ?? {},
-      injected: [],
-      inject(message) { this.injected.push(message) },
-    }
-  }
-
-  /**
-   * 取该桩上下文的索引段落求值函数。
-   *
-   * 注入标记的第二个触发点在 `buildIndex`（「首次产出非空索引」兜底）里，
-   * 而 `assemble()` 只跑瀑布、**不求值 systemPrompt 段落**，所以兜底路径必须
-   * 直接调段落正文才能测到（⑦ 里那条「工具晚注册后补投」就是靠它）。
-   * @param {object} ctx - 桩上下文。
-   * @returns {(agent: object) => string}
-   */
-  function indexTextOf(ctx) {
-    const section = ctx.__.sections.find((item) => item.name === 'tool-discovery:index')
-    return (agent) => section.text({ agent })
-  }
-
-  // ① agent/created 就投：赶在第一步之前入队，用户第一条消息就能在 GUI 看到。
-  const ctx = boot({ stepAdmission: true })
-  const agent = makeInjectAgent('s-inject')
-  await emit(ctx, 'agent/created', { agent })
-  await waitFor(() => agent.injected.length > 0)
-  const msg = agent.injected[0]
-  check(agent.injected.length === 1, 'agent/created 后投出恰一条「上下文注入」标记')
-  check(msg?.role === 'user', '标记是 user/message（GUI 的「上下文注入」列表只认这个）')
-  check(msg?.source?.kind === 'plugin:tool-discovery', 'source.kind 是 plugin:tool-discovery（GUI 直接展示这个裸 kind）')
-  check(msg?.source?.plugin === 'tool-discovery', 'source.plugin 用裸插件名，且常量存在（PACKAGE_NAME 未定义会 ReferenceError）')
-  check(msg?.source?.form === undefined, '不声明 form：按不透明体渲染正文，不需要 instructions 的 changes 数组')
-  check(msg?.source?.injectionVersion === 2, 'source 带 injectionVersion（去重按版本，不按正文）')
-  const injectedText = typeof msg?.content?.[0]?.text === 'string' ? msg.content[0].text : ''
-  const discoverable = String(msg?.source?.discoverable ?? '')
-  check(injectedText.includes('<available-tools-index>'), '标记正文点明索引段落的位置')
-  check(injectedText.length < 200, '正文是一句短说明（模型每轮都会重发它，不能塞清单）')
-  check(!injectedText.includes('\n- '), '正文里没有工具清单行（清单不进模型上下文）')
-  check(discoverable.includes('web_search') && discoverable.includes('mcp__mail__send'), 'source.discoverable 列出可发现工具名（GUI 展开可见）')
-  check(discoverable.includes('danger_tool') && !discoverable.includes('read'), 'source 清单与档位判定一致：只含可发现档，不含默认档')
-  check(
-    String(msg?.id ?? '').startsWith('probe-host-'),
-    '消息由宿主的 createUserMessage 构造（link 安装下走 argv[1] 那棵依赖树，不是手搓对象）',
+  const catalogOf = (decision) => decision.messages.find(
+    (item) => item.source?.kind === 'tool-discovery' && item.source?.form === 'catalog',
   )
 
-  // ② 幂等：两个触发点（agent/created 与「首次产出非空索引」兜底）同时在场也只投一条。
-  await emit(ctx, 'agent/created', { agent })
-  await assemble(ctx, agent, schemasOf(ctx))
-  await delay(20)
-  check(agent.injected.length === 1, 'agent/created 与索引兜底两个触发点不会重复投')
-
-  // ②b 工具陆续注册会让正文每步都变：**不能**因此再投（历史 bug：每条用户消息都注入）。
-  const ctxLate = boot()
-  const lateGrowing = makeInjectAgent('s-inject-growing')
-  await emit(ctxLate, 'agent/created', { agent: lateGrowing })
-  await waitFor(() => lateGrowing.injected.length > 0)
-  ctxLate.__.tools.set('later_tool', { name: 'later_tool', description: '后注册的工具。' })
-  indexTextOf(ctxLate)(lateGrowing)
-  await delay(20)
-  check(lateGrowing.injected.length === 1, '工具后注册（正文变了）也不补投：每个会话只投一次')
-
-  // ②c 预算极紧时：段落截断并指向标记，标记仍列全部（用户要看完整清单）。
-  const tightCtx = makeCtx()
-  apply(tightCtx, { indexBudgetChars: 200, summaryChars: 40 })
-  const tightAgent = makeInjectAgent('s-inject-tight')
-  await emit(tightCtx, 'agent/created', { agent: tightAgent })
-  await waitFor(() => tightAgent.injected.length > 0)
-  const tightSection = indexTextOf(tightCtx)(tightAgent)
-  const tightMessage = tightAgent.injected[0]
-  const tightText = String(tightMessage?.content?.[0]?.text ?? '')
-  const tightList = String(tightMessage?.source?.discoverable ?? '')
-  check(tightSection.includes('还有') && tightSection.includes('plugin:tool-discovery 注入条目'), '段落超预算时尾行指向注入条目（完整清单）')
-  check(tightList.includes('web_search') && tightList.includes('mcp__mail__send') && tightList.includes('danger_tool'), '注入标记的 source 清单不受 indexBudgetChars 截断，全部列出')
-  check(tightText.length < 200 && !tightText.includes('还有'), '预算再紧，模型侧的正文也就一句（清单不占上下文）')
-
-  // ③ 恢复会话：会话历史里已经有同版本标记 → 不再投第二遍。
-  const sameCtx = boot()
-  const first = makeInjectAgent('s-inject-first')
-  await emit(sameCtx, 'agent/created', { agent: first })
-  await waitFor(() => first.injected.length > 0)
-  const firstMessage = first.injected[0]
-  const resumedCtx = boot()
-  const resumed = makeInjectAgent('s-inject-resume', {
-    events: [{ type: 'user/message', data: firstMessage }],
-  })
-  await emit(resumedCtx, 'agent/created', { agent: resumed })
-  indexTextOf(resumedCtx)(resumed)
-  await delay(20)
-  check(resumed.injected.length === 0, '会话历史里已有同版本标记 → 恢复会话不再投第二遍')
-
-  // ③b 历史里是旧版标记（无版本号 / 旧版本号）→ 补一条当前版本，不用新开会话。
-  for (const [label, source] of [
-    ['无版本号的旧标记', { kind: 'plugin:tool-discovery', plugin: 'tool-discovery' }],
-    ['版本 1 的旧标记', { kind: 'plugin:tool-discovery', plugin: 'tool-discovery', injectionVersion: 1 }],
-  ]) {
-    const upgradedCtx = boot()
-    const upgraded = makeInjectAgent(`s-inject-upgrade-${String(source.injectionVersion ?? 0)}`, {
-      events: [{
-        type: 'user/message',
-        data: {
-          source,
-          content: [{ type: 'text', text: '（旧版正文）' }],
-        },
-      }],
-    })
-    await emit(upgradedCtx, 'agent/created', { agent: upgraded })
-    await waitFor(() => upgraded.injected.length > 0)
+  // ① 首步注入 + 结构 + 内容
+  {
+    const ctx = boot()
+    const agent = makeCatalogAgent('s-cat-basic')
+    const decision = await stepCatalog(ctx, agent)
+    const message = catalogOf(decision)
+    check(message !== undefined, '首步 pre-step 注入目录消息')
+    check(message.role === 'user', '目录消息是 user/message')
+    check(message.source.kind === 'tool-discovery', 'source.kind 是 tool-discovery')
+    check(message.source.form === 'catalog', 'source.form 是 catalog')
+    check(typeof message.source.digest === 'string' && message.source.digest.length > 0, 'source 带 digest 用于去重')
+    check(message.source.update === undefined, '首版目录不带 update')
+    const entries = message.source.entries
+    check(entries.some((entry) => entry.name === 'web_search' && entry.description.includes('检索公开网页')), 'entries 带工具名与摘要')
+    check(entries.some((entry) => entry.name === 'mcp__mail__send'), 'entries 含插件工具')
+    check(!entries.some((entry) => ['read', 'bash', 'tool_discovery'].includes(entry.name)), '默认/入口工具不进目录')
+    const text = String(message.content[0].text)
+    check(text.includes('<system-reminder>') && text.includes('<available_tools>'), '正文用 system-reminder/available_tools 包裹')
+    check(entries.every((entry) => text.includes(`- ${entry.name} — ${entry.description}`)), '正文与 entries 逐条同源')
+    check(text.includes('tool_discovery') && text.includes('activate:true'), '正文指引用 tool_discovery 检索并激活')
+    check(!text.includes('<available-tools-index>') && !text.includes('system prompt'), '正文不再引用 system prompt 段落')
+    check(String(message.id).startsWith('probe-host-'), '消息由宿主 createUserMessage 构造')
     check(
-      upgraded.injected[0]?.source?.injectionVersion === 2,
-      `历史里是${label}时补投一条版本 2（插件升级后老会话也跟上）`,
+      agent.session.events.some((event) => event.type === 'user/message' && event.data.id === message.id),
+      '目录消息进入会话历史（user/message）',
     )
   }
 
-  // ④ 待投队列里已经有同一份正文（上一轮投了还没被取走）同样按已投处理。
-  const pendingCtx = boot()
-  const pending = makeInjectAgent('s-inject-pending', {
-    inbox: { nextStep: [firstMessage] },
-  })
-  await emit(pendingCtx, 'agent/created', { agent: pending })
-  await delay(20)
-  check(pending.injected.length === 0, '待投队列里已有同版本标记 → 不重复投')
-
-  // ⑤ 关闭自动发现（插件整体退出）：索引段落都不生成，标记也不该投。
-  const offCtx = makeCtx()
-  apply(offCtx, { autoDiscover: false, indexBudgetChars: 2000, summaryChars: 40 })
-  const offAgent = makeInjectAgent('s-inject-off')
-  await emit(offCtx, 'agent/created', { agent: offAgent })
-  indexTextOf(offCtx)(offAgent)
-  await delay(20)
-  check(offAgent.injected.length === 0, '关闭自动发现时不投标记（插件整体退出，没有「索引」可报）')
-
-  // ⑥ 入口工具被屏蔽：索引整段不生成，标记也不该说「已注入索引」。
-  const wsInjectBlock = join(tmp, 'ws-inject-block')
-  mkdirSync(join(wsInjectBlock, '.dsh'), { recursive: true })
-  writeFileSync(
-    join(wsInjectBlock, '.dsh', 'tool-policy.json'),
-    JSON.stringify({ default: [], blocked: ['tool_discovery'] }),
-  )
-  const blockCtx = boot()
-  const blockAgent = makeInjectAgent('s-inject-blocked', { cwd: wsInjectBlock })
-  await emit(blockCtx, 'agent/created', { agent: blockAgent })
-  indexTextOf(blockCtx)(blockAgent)
-  await delay(20)
-  check(blockAgent.injected.length === 0, '入口工具被屏蔽（索引为空）时不投标记')
-
-  // ⑦ 创建那一刻工具还没注册齐（算出 0 个）→ 先不投；工具晚注册后由索引兜底补投。
-  const lateCtx = boot({ tools: [{ name: 'read', description: '读取文件。' }] })
-  const lateAgent = makeInjectAgent('s-inject-late')
-  await emit(lateCtx, 'agent/created', { agent: lateAgent })
-  await delay(20)
-  check(lateAgent.injected.length === 0, '创建时没有可发现工具 → 先不投（不把空索引说成已注入）')
-  lateCtx.__.tools.set('web_search', { name: 'web_search', description: '检索公开网页，返回标题与链接。' })
-  const lateIndex = lateCtx.__.sections.find((item) => item.name === 'tool-discovery:index').text({ agent: lateAgent })
-  await waitFor(() => lateAgent.injected.length > 0)
-  check(lateIndex.includes('web_search'), '晚注册的工具进了索引')
-  check(lateAgent.injected.length === 1, '工具晚注册后由「首次产出非空索引」兜底补投一条')
-  check(
-    String(lateAgent.injected[0]?.source?.discoverable ?? '').includes('web_search'),
-    '兜底补投的那条也带着清单（在 source 里）',
-  )
-
-  // ⑧ 投递抛错：不穿到宿主事件监听，也不占位死锁——下一步还能重试成功。
-  const throwCtx = boot()
-  const throwAgent = makeInjectAgent('s-inject-throw')
-  throwAgent.inject = () => { throw new Error('inject boom') }
-  let crashed = false
-  try {
-    await emit(throwCtx, 'agent/created', { agent: throwAgent })
-    await delay(20)
-  } catch {
-    crashed = true
+  // ② 无变化不重投
+  {
+    const ctx = boot()
+    const agent = makeCatalogAgent('s-cat-stable')
+    await stepCatalog(ctx, agent)
+    const before = agent.session.events.length
+    const decision = await stepCatalog(ctx, agent)
+    check(catalogOf(decision) === undefined, '内容未变时下一步不重复注入')
+    check(agent.session.events.length === before, '会话历史没有多出重复目录')
   }
-  check(!crashed, 'agent.inject 抛错不穿透宿主事件监听（失败开放）')
-  check(throwAgent.injected.length === 0, '投递失败时没有假成功')
-  throwAgent.inject = (message) => throwAgent.injected.push(message)
-  indexTextOf(throwCtx)(throwAgent)
-  await waitFor(() => throwAgent.injected.length > 0)
-  check(throwAgent.injected.length === 1, '投递失败后下一步能重试成功（失败时不占位）')
 
-  // ⑨ 宿主依赖树彻底解析不到 → 不投、不崩、warn 一次。这条只能在**新进程**里测：
-  //    解析结果在进程内被缓存，探针本体已经把假宿主树挂上了。
-  const fallbackScript = join(tmp, 'inject-resolve-fail.mjs')
-  writeFileSync(fallbackScript, [
-    `import { apply } from ${JSON.stringify(pathToFileURL(join(here, '..', 'index.js')).href)}`,
-    'const tools = new Map([',
-    "  ['read', { name: 'read', description: '读取文件。' }],",
-    "  ['web_search', { name: 'web_search', description: '检索公开网页。' }],",
-    '])',
-    'const warns = []',
-    'const sections = []',
-    'const listeners = []',
-    'const ctx = {',
-    "  effect(fn) { const disposer = fn(); return typeof disposer === 'function' ? disposer : () => {} },",
-    '  on(event, handler) { listeners.push({ event, handler }) },',
-    '  tools: {',
-    '    register() { return () => {} },',
-    '    guard() { return () => {} },',
-    '    schemas() { return [...tools.values()] },',
-    '  },',
-    '  systemPrompt: {',
-    '    section(section) { sections.push(section); return () => {} },',
-    '    getSectionOrder() { return 5000 },',
-    '  },',
-    '  agents: { get() {}, list() { return [] } },',
-    '  webServer: { register() { return () => {} } },',
-    '  connection: { requestRejection() {} },',
-    '  workspaceRegistry: { list() { return [] } },',
-    '  logger: { warn(message) { warns.push(String(message)) } },',
-    '  inject() {},',
-    '}',
-    'apply(ctx, { indexBudgetChars: 2000, summaryChars: 40 })',
-    'const agent = {',
-    "  id: 's-inject-no-llm',",
-    '  session: {',
-    "    header: { cwd: process.env.PROBE_CWD, seedLength: 0 },",
-    '    events: [],',
-    '    ownEvents() { return this.events },',
-    '  },',
-    '  inbox: {},',
-    '  injected: [],',
-    '  inject(message) { this.injected.push(message) },',
-    '}',
-    "for (const listener of listeners.filter((item) => item.event === 'agent/created')) await listener.handler({ agent })",
-    "sections.find((item) => item.name === 'tool-discovery:index').text({ agent })",
-    'await new Promise((resolve) => setTimeout(resolve, 150))',
-    "if (agent.injected.length !== 0) { console.error('unexpected-inject'); process.exit(1) }",
-    "if (warns.length !== 1) { console.error('warns=' + warns.length); process.exit(1) }",
-    "console.log('OK')",
-  ].join('\n'))
-  const fallbackRun = spawnSync(process.execPath, [fallbackScript], {
-    cwd: here,
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      // 一个没有 profiles/node_modules 的 DSH_HOME：三条解析锚点全部落空。
-      DSH_HOME: join(tmp, 'home-no-profile'),
-      PROBE_CWD: join(tmp, 'ws-none'),
-    },
-  })
-  check(
-    fallbackRun.status === 0 && fallbackRun.stdout.trim() === 'OK',
-    `解析不到宿主 createUserMessage 时不投、不崩、只 warn 一次${fallbackRun.status === 0 ? '' : `（子进程失败：${fallbackRun.stderr.slice(0, 200)}）`}`,
-  )
+  // ③ 工具晚注册 → update
+  {
+    const ctx = boot()
+    const agent = makeCatalogAgent('s-cat-late')
+    await stepCatalog(ctx, agent)
+    ctx.__.tools.set('later_tool', { name: 'later_tool', description: '后注册的工具。' })
+    const decision = await stepCatalog(ctx, agent)
+    const message = catalogOf(decision)
+    check(message?.source?.update === true, '工具晚注册后下一步注入 update 版目录')
+    check(message.source.entries.some((entry) => entry.name === 'later_tool'), '新目录包含晚注册的工具')
+    const text = String(message.content[0].text)
+    check(text.includes('取代') && text.includes('later_tool — 后注册的工具。'), '更新正文声明取代旧清单并列出新工具')
+    const next = await stepCatalog(ctx, agent)
+    check(catalogOf(next) === undefined, '更新后再次稳定，不重复注入')
+  }
+
+  // ④ 策略改档（工作区）→ update
+  {
+    const ws = join(tmp, 'ws-cat-change')
+    mkdirSync(join(ws, '.dsh'), { recursive: true })
+    writeFileSync(join(ws, '.dsh', 'tool-policy.json'), JSON.stringify({ default: [], blocked: [] }))
+    const ctx = boot()
+    const agent = makeCatalogAgent('s-cat-change', { cwd: ws })
+    const first = await stepCatalog(ctx, agent)
+    check(catalogOf(first).source.entries.some((entry) => entry.name === 'web_search'), '首次目录含 web_search')
+    writeFileSync(join(ws, '.dsh', 'tool-policy.json'), JSON.stringify({ default: ['web_search'], blocked: [] }))
+    const second = await stepCatalog(ctx, agent)
+    const message = catalogOf(second)
+    check(message?.source?.update === true, '工作区把 web_search 提为默认后目录更新')
+    check(!message.source.entries.some((entry) => entry.name === 'web_search'), '更新后的目录不再包含已变默认的 web_search')
+  }
+
+  // ⑤ 列表清空 → 发空目录作废旧清单
+  {
+    const ws = join(tmp, 'ws-cat-empty')
+    mkdirSync(join(ws, '.dsh'), { recursive: true })
+    const ctx = boot()
+    const agent = makeCatalogAgent('s-cat-empty', { cwd: ws })
+    await stepCatalog(ctx, agent)
+    writeFileSync(join(ws, '.dsh', 'tool-policy.json'), JSON.stringify({
+      default: ['read', 'bash', 'web_search', 'mcp__mail__send', 'danger_tool'], blocked: [],
+    }))
+    const decision = await stepCatalog(ctx, agent)
+    const message = catalogOf(decision)
+    check(message !== undefined && message.source.update === true, '可发现列表清空时发布空目录（update）')
+    check(Array.isArray(message.source.entries) && message.source.entries.length === 0, '撤回消息 entries 为空')
+    check(String(message.content[0].text).includes('没有可供按需激活的工具'), '撤回正文说明没有可发现工具、之前清单作废')
+  }
+
+  // ⑥ 关闭自动发现 / 入口被屏蔽：什么都不发（即使历史里有目录）且不枚举工具表
+  {
+    const offCtx = makeCtx()
+    apply(offCtx, { autoDiscover: false, indexBudgetChars: 2000, summaryChars: 40 })
+    const offAgent = makeCatalogAgent('s-cat-off')
+    const original = offCtx.tools.schemas
+    let enumerated = 0
+    offCtx.tools.schemas = (...args) => { enumerated += 1; return original.apply(offCtx.tools, args) }
+    const offDecision = await stepCatalog(offCtx, offAgent)
+    offCtx.tools.schemas = original
+    check(offDecision.messages.length === 0, '关闭自动发现：pre-step 不注入目录')
+    check(enumerated === 0, '关闭自动发现：不枚举工具表（连 schemas 都不调）')
+
+    const seededCtx = makeCtx()
+    apply(seededCtx, { autoDiscover: false, indexBudgetChars: 2000, summaryChars: 40 })
+    const seeded = makeCatalogAgent('s-cat-off-seeded')
+    seeded.session.appendMessage({
+      id: 'seed-old',
+      role: 'user',
+      content: [{ type: 'text', text: '旧目录' }],
+      source: {
+        kind: 'tool-discovery',
+        form: 'catalog',
+        entries: [{ name: 'web_search', description: '检索公开网页' }],
+        digest: 'old-digest',
+      },
+    })
+    const seededDecision = await stepCatalog(seededCtx, seeded)
+    check(seededDecision.messages.length === 0, '关闭态历史里有旧目录也什么都不发（不发撤回）')
+
+    const wsBlock = join(tmp, 'ws-cat-blocked')
+    mkdirSync(join(wsBlock, '.dsh'), { recursive: true })
+    writeFileSync(join(wsBlock, '.dsh', 'tool-policy.json'), JSON.stringify({ default: [], blocked: ['tool_discovery'] }))
+    const blockCtx = boot()
+    const blockAgent = makeCatalogAgent('s-cat-blocked', { cwd: wsBlock })
+    const blockDecision = await stepCatalog(blockCtx, blockAgent)
+    check(catalogOf(blockDecision) === undefined, '入口工具被屏蔽：不注入目录')
+  }
+
+  // ⑦ 恢复会话（历史同 digest 不重投）/ 压缩移出 visible surface 后重投 / 旧消息格式忽略并补发
+  {
+    const ws = join(tmp, 'ws-cat-resume')
+    mkdirSync(join(ws, '.dsh'), { recursive: true })
+    const ctx1 = boot()
+    const agent1 = makeCatalogAgent('s-cat-resume-1', { cwd: ws })
+    const first = catalogOf(await stepCatalog(ctx1, agent1))
+    const resumedCtx = boot()
+    const resumed = makeCatalogAgent('s-cat-resume-2', { cwd: ws })
+    resumed.session.appendMessage(first)
+    const resumedDecision = await stepCatalog(resumedCtx, resumed)
+    check(catalogOf(resumedDecision) === undefined, '恢复会话历史里已有同 digest 目录 → 不重投')
+
+    resumed.session.hideNode(0)
+    const afterCompact = await stepCatalog(resumedCtx, resumed)
+    const compacted = catalogOf(afterCompact)
+    check(compacted !== undefined && compacted.source.entries.length === first.source.entries.length, '旧目录被压缩移出可见面后重投目录')
+
+    const legacyCtx = boot()
+    const legacy = makeCatalogAgent('s-cat-legacy', { cwd: ws })
+    legacy.session.appendMessage({
+      id: 'legacy-v2',
+      role: 'user',
+      content: [{ type: 'text', text: '本会话已开启按需发现：…' }],
+      source: {
+        kind: 'plugin:tool-discovery',
+        plugin: 'tool-discovery',
+        injectionVersion: 2,
+        discoverable: 'web_search、mcp__mail__send',
+      },
+    })
+    const legacyDecision = await stepCatalog(legacyCtx, legacy)
+    const legacyMessage = catalogOf(legacyDecision)
+    check(legacyMessage !== undefined && legacyMessage.source.form === 'catalog', '旧版标记被忽略，补发 catalog 新格式')
+  }
+
+  // ⑧ 预算截断：正文列出数与 entries 一致
+  {
+    const ctx = makeCtx()
+    apply(ctx, { indexBudgetChars: 200, summaryChars: 40 })
+    const agent = makeCatalogAgent('s-cat-tight')
+    const message = catalogOf(await stepCatalog(ctx, agent))
+    const text = String(message?.content?.[0]?.text ?? '')
+    check(text.includes('还有') && text.includes('未列出'), '预算不够时尾行说明省略了多少个')
+    check(message?.source?.entries?.length < 3, '预算截断时 entries 只记录实际列出的条目')
+    const lineCount = text.split('\n').filter((line) => line.startsWith('- ')).length
+    check(lineCount === message?.source?.entries?.length, '正文列出的行数与 entries 一致')
+    const tight = makeCtx()
+    apply(tight, { indexBudgetChars: 90, summaryChars: 40 })
+    const tightMessage = catalogOf(await stepCatalog(tight, makeCatalogAgent('s-cat-tight2')))
+    check(String(tightMessage?.content?.[0]?.text ?? '').includes('列不下'), '预算极小时只报数量')
+  }
+
+  // ⑨ 不同 agent 的目录注入相互独立
+  {
+    const ctx = boot()
+    const a = makeCatalogAgent('s-cat-a')
+    const b = makeCatalogAgent('s-cat-b')
+    await stepCatalog(ctx, a)
+    const bDecision = await stepCatalog(ctx, b)
+    check(catalogOf(bDecision) !== undefined, '每个 agent 按自己的会话历史独立注入')
+    const aAgain = await stepCatalog(ctx, a)
+    check(catalogOf(aAgain) === undefined, '另一个 agent 的注入不影响本 agent 的去重')
+  }
+
+  // ⑩ 失败开放：schemas 抛错 → 原样返回 decision；reject 决策透传
+  {
+    const ctx = boot()
+    const agent = makeCatalogAgent('s-cat-fail')
+    const original = ctx.tools.schemas
+    ctx.tools.schemas = () => { throw new Error('schemas boom') }
+    const decision = await runPreStep(ctx, agent)
+    check(decision.kind === 'enter' && decision.messages.length === 0, 'schemas 抛错时失败开放（不注入、不抛）')
+    ctx.tools.schemas = original
+    const reject = { kind: 'reject' }
+    const rejected = await runPreStep(ctx, agent, reject)
+    check(rejected === reject, '下一层返回 reject 时原样透传，不追加消息')
+  }
+
+  // ⑪ 宿主依赖树彻底解析不到 → 不投、不崩、warn 一次（只能在新进程里测）
+  {
+    const fallbackScript = join(tmp, 'catalog-resolve-fail.mjs')
+    writeFileSync(fallbackScript, [
+      `import { apply } from ${JSON.stringify(pathToFileURL(join(here, '..', 'index.js')).href)}`,
+      'const tools = new Map([',
+      "  ['read', { name: 'read', description: '读取文件。' }],",
+      "  ['web_search', { name: 'web_search', description: '检索公开网页。' }],",
+      '])',
+      'const warns = []',
+      'const listeners = []',
+      'const ctx = {',
+      "  effect(fn) { const disposer = fn(); return typeof disposer === 'function' ? disposer : () => {} },",
+      '  on(event, handler) { listeners.push({ event, handler }) },',
+      '  tools: {',
+      '    register() { return () => {} },',
+      '    guard() { return () => {} },',
+      '    schemas() { return [...tools.values()] },',
+      '  },',
+      '  agents: { get() {}, list() { return [] } },',
+      '  webServer: { register() { return () => {} } },',
+      '  connection: { requestRejection() {} },',
+      '  workspaceRegistry: { list() { return [] } },',
+      '  logger: { warn(message) { warns.push(String(message)) } },',
+      '  inject() {},',
+      '}',
+      'apply(ctx, { indexBudgetChars: 2000, summaryChars: 40 })',
+      'const agent = {',
+      "  id: 's-cat-no-llm',",
+      '  session: {',
+      "    header: { cwd: process.env.PROBE_CWD, seedLength: 0 },",
+      '    events: [],',
+      '    ownEvents() { return this.events },',
+      '  },',
+      '}',
+      "for (const listener of listeners.filter((item) => item.event === 'agent/pre-step')) {",
+      '  const decision = await listener.handler(',
+      "    { agent, messages: [], signal: { throwIfAborted() {} }, turn: 1, step: 1, modelSelection: {} },",
+      "    () => Promise.resolve({ kind: 'enter', messages: [] }),",
+      '  )',
+      "  if (decision.messages.length !== 0) { console.error('unexpected-inject'); process.exit(1) }",
+      '}',
+      "if (warns.length !== 1) { console.error('warns=' + warns.length); process.exit(1) }",
+      "console.log('OK')",
+    ].join('\n'))
+    const fallbackRun = spawnSync(process.execPath, [fallbackScript], {
+      cwd: here,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        // 一个没有 profiles/node_modules 的 DSH_HOME：三条解析锚点全部落空。
+        DSH_HOME: join(tmp, 'home-no-profile'),
+        PROBE_CWD: join(tmp, 'ws-none'),
+      },
+    })
+    check(
+      fallbackRun.status === 0 && fallbackRun.stdout.trim() === 'OK',
+      `解析不到宿主 createUserMessage 时不投、不崩、只 warn 一次${fallbackRun.status === 0 ? '' : `（子进程失败：${fallbackRun.stderr.slice(0, 200)}）`}`,
+    )
+  }
 }
 
 /**

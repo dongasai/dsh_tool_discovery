@@ -109,16 +109,14 @@ function fixtureData() {
     global: { defaultTools: ['read'], blockedTools: [], indexBudgetChars: 4000, summaryChars: 80 },
     workspace: { default: ['mcp__mail__send'], blocked: ['web_search'], indexBudgetChars: null, summaryChars: null },
     counts: { total: 5, default: 3, discoverable: 0, blocked: 2 },
-    // 注入消耗（Host 数据面）：面板据此提示「这套索引大概占多少上下文」。
+    // 注入消耗（Host 数据面）：面板据此提示「这份可发现目录大概占多少上下文」。
     injection: {
       available: true,
       tools: 64,
       budgetChars: 4000,
       truncated: true,
-      section: { chars: 1200, approxTokens: 400, tools: 12 },
-      message: { chars: 86, approxTokens: 40 },
-      guiList: { chars: 1500, tools: 64 },
-      totalApproxTokens: 440,
+      catalog: { chars: 1200, approxTokens: 400, tools: 12 },
+      totalApproxTokens: 400,
     },
     admission: { installed: true },
     tools: [
@@ -358,9 +356,9 @@ async function renderPanel(panel, stub, props) {
   check(!labels.has('默认'), '旧文案「默认」已被「默认可用」取代')
   check(bucketButtons.every((button) => typeof button.props.title === 'string' && button.props.title.length > 0), '每个档位按钮都有 tooltip')
 
-  // 屏蔽档的 tooltip 要说明「不注入提示词」
+  // 屏蔽档的 tooltip 要说明「不注入目录」
   const blockedButton = bucketButtons.find((button) => button.children?.[0] === '屏蔽')
-  check(blockedButton?.props?.title?.includes('不注入提示词') === true, '屏蔽档 tooltip 说明「不注入提示词」')
+  check(blockedButton?.props?.title?.includes('不注入目录') === true, '屏蔽档 tooltip 说明「不注入目录」')
 
   // ---------------------------------------------------------------- 5. 来源角标
   const badges = nodes.filter((node) => typeof node.props?.['aria-label'] === 'string' && node.props['aria-label'].startsWith('档位来源'))
@@ -395,18 +393,17 @@ async function renderPanel(panel, stub, props) {
 
   // ---------------------------------------------------------------- 7c. 注入消耗提示
   //
-  // 用户要求：工作区面板要给出「注入的大致消耗」提示——完整清单与提示词段落各占多少，
-  // 合计每轮多少。数字按 Host 给的粗估渲染，标明「（粗估）」与「≈」。
+  // 注入消耗按「可发现工具目录上下文消息」的字符/token 粗估渲染，标明「（粗估）」与「≈」。
   const cost = nodes.find((node) => typeof node.children?.[0] === 'string' && node.children[0].startsWith('注入消耗'))
   const costText = cost?.children?.[0] ?? ''
   check(cost !== undefined, '工作区面板给出注入消耗提示')
   check(costText.includes('（粗估）') && costText.includes('≈'), '消耗提示标明是粗估')
-  check(costText.includes('提示词段落 1.2 KB') && costText.includes('≈400 tokens'), '列出提示词段落的字符与 token 粗估')
-  check(costText.includes('已按 indexBudgetChars 截断，只列 12/64 个'), '段落被预算截断时说明只列了多少个')
-  check(costText.includes('注入正文 86 字') && costText.includes('≈40 tokens'), '列出注入正文（模型可见的那句）的消耗')
-  check(costText.includes('合计 ≈440 tokens/轮'), '合计只算进模型的两段')
-  check(costText.includes('完整清单（64 个名字）只放在 source 字段里供这里查看，不进模型上下文'), '讲清完整清单放在 source、不进模型')
-  check(!costText.includes('9.8 KB'), '不再把完整清单算作上下文开销')
+  check(costText.includes('可发现工具目录 1.2 KB') && costText.includes('≈400 tokens/轮'), '列出目录消息的字符与 token 粗估')
+  check(costText.includes('已按 indexBudgetChars 截断，只列 12/64 个'), '目录被预算截断时说明只列了多少个')
+  check(costText.includes('插件上下文消息，放在 system prompt 之后，随会话历史每轮重发'), '讲清这是上下文消息、放在 system prompt 之后')
+  check(costText.includes('GUI 展开的条目与模型读到的正文同源（12 个）'), '讲清 GUI 条目与模型正文同源')
+  check(costText.includes('≈400 tokens/轮'), '合计就是目录消息的每轮粗估')
+  check(!costText.includes('提示词段落') && !costText.includes('注入正文'), '不再使用旧的段落/正文分段口径')
   check(cost?.props?.title?.includes('仅作量级参考') === true, '消耗提示的 tooltip 讲清粗估口径')
 
   // 老 Host 没有 injection 字段时不渲染这一行（面板比 Host 新也不能报错）。
@@ -615,7 +612,7 @@ async function renderPanel(panel, stub, props) {
   check(switchButton(offTree)?.children?.[0] === '已关闭', '点开关后显示「已关闭」')
   const offState = stub.walk(offTree).find((node) => typeof node.children?.[0] === 'string'
     && node.children[0].startsWith('已关闭'))
-  check(offState?.props?.title?.includes('不再生成可发现索引') === true, '关闭态的说明给出后果')
+  check(offState?.props?.title?.includes('不再注入可发现工具目录') === true, '关闭态的说明给出后果')
   check(offBanner(offTree) !== undefined, '关闭态显示提示条')
   check(offBanner(offTree).children[0].includes('本插件整体退出'), '提示条讲清关闭 = 插件整体退出')
   check(offBanner(offTree).children[0].includes('所有已注册工具都完整进声明'), '提示条讲清工具全部直通进声明')
@@ -651,15 +648,13 @@ async function renderPanel(panel, stub, props) {
   const closedData = () => ({
     ...fixtureData(),
     autoDiscover: { enabled: false, origin: 'workspace', global: true, workspace: false },
-    // 关闭 = 插件整体退出：没有可发现索引，消耗为 0（面板要如实说「不注入」）。
+    // 关闭 = 插件整体退出：不注入可发现工具目录，消耗为 0（面板要如实说「不注入」）。
     injection: {
       available: false,
       tools: 0,
       budgetChars: 4000,
       truncated: false,
-      section: { chars: 0, approxTokens: 0, tools: 0 },
-      message: { chars: 0, approxTokens: 0 },
-      guiList: { chars: 0, tools: 0 },
+      catalog: { chars: 0, approxTokens: 0, tools: 0 },
       totalApproxTokens: 0,
     },
     // 关闭态的数据面按新语义给出：除了入口工具仍报 blocked + origin=auto-discover
@@ -689,7 +684,7 @@ async function renderPanel(panel, stub, props) {
   check(closedBanner.children[0].includes('不再显示档位，也不可编辑'), '数据面已关闭时提示条说明列表已锁定')
   const closedCost = stub2.walk(closed.tree).find((node) => typeof node.children?.[0] === 'string'
     && node.children[0].startsWith('注入消耗'))
-  check(closedCost?.children?.[0]?.includes('没有可发现工具') === true, '关闭态消耗提示如实说「不注入索引」')
+  check(closedCost?.children?.[0]?.includes('没有可发现工具') === true && closedCost?.children?.[0]?.includes('不注入目录') === true, '关闭态消耗提示如实说「不注入目录」')
   // 关闭态下三档开关整排**不渲染**：那仍然是用插件的方式描述工具，而关闭后
   // 工具就是原样全量进声明，没有档位可言（2026-12-07 语义）。
   check(bucketButtons(closed.tree).length === 0, '数据面已关闭时行内不再渲染三档开关')

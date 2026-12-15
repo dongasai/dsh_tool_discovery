@@ -6,6 +6,9 @@
 
 | 时间 | 变更 | 说明 |
 | --- | --- | --- |
+| 2026-12-15T14:45:00+08:00 | 用例 10 补 sg-mem 供应商断言 | 用户病例：`memory_edit` 被面板归类到「其他」。根因是 `@dongasai/dsh-sg-mem-client` 的 16 个工具（`memory_*` / `ask` / `skill_*`）注册得比本插件早，register 拦截没捕到，约定表也没这行。约定表新增 `sg-mem-client`（label「简单记忆」）后，`probe.mjs` 248 → **252** 项：`memory_edit` 归 `sg-mem-client` 且 label 正确、`memory_write`/`memory_soul` 同组、`ask` 与 `skill_list` 同组，全部不再是「其他」。 |
+| 2026-12-15T14:10:00+08:00 | 新增新宿主对口探针 `modern.mjs` | DSH 0.3.0 移除了 `ToolsService.resolve()` / `schemas()`，主探针仍只覆盖老 API 桩，新增 **29** 项新宿主探针：桩提供 `ctx.tools.getAll()` 与 `agent.ctx.tools.restrict({ allow })`，且 `restrict()` 内部同步发 `tools/change`（照抄宿主顺序，钉住 `restrict → tools/change → syncAdmission` 的重入保护）。断言：agent/created 就装限制（默认档在、可发现档被藏、入口在、allow 不点名 `run_code`）、pre-step 注入 catalog（`source.kind/form/entries`、消息 ID 来自假宿主构造器、目录含被限制藏起的工具与晚注册工具、默认档不进目录）、同 digest 不重投、激活后 allow 立刻变宽、屏蔽名单同时收窄声明与 guard、面板数据 200 且 `admission.installed=true`、关闭自动发现后不注入且入口消失、可发现工具直通。 |
+| 2026-12-15T09:30:00+08:00 | 主探针改到 pre-step catalog 目录 | `probe.mjs` 227 → **248** 项：桩新增 `makeCatalogSession` / `makeCatalogAgent` / `runPreStep` / `stepCatalog`（模拟宿主把 decision.messages 追加进会话历史）；用例 2/4/7/8/15/18/19 改写/重写——断言不再注册 system prompt 段落、`inject` 不含 systemPrompt、pre-step 注入 `source = { kind: 'tool-discovery', form: 'catalog', entries, digest, update? }` 的 user/message、正文与 entries 同源、无变化不重投、工具晚注册/策略改档 update、列表清空发空目录、关闭/入口屏蔽什么都不发且不调 schemas、历史同 digest 不重投、压缩后重投、旧 `plugin:tool-discovery` 标记被忽略并补发、预算截断、不同 agent 独立、schemas 抛错失败开放、reject 透传、构造器解析失败只 warn 一次（子进程）；`client.mjs` 144 项文案断言同步为 `catalog` 消耗字段与新文案、tooltip 断言改「不注入目录」；`universe.mjs` 通过 |
 | 2026-11-12T23:18:32+08:00 | 初始化 | 由 `init-architect` 技能扫描生成，模块覆盖 3/3 文件 |
 | 2026-11-14T01:23:07+08:00 | 新增 `client.mjs` | 浏览器半边 UI 探针（最小 React 桩，38 项断言）；补用例段 14/15 说明；文件覆盖 3/4 → 4/4 |
 | 2026-11-14T17:55:00+08:00 | 悬停底色可见性断言 | 38 → 48 项：① 悬停样式必须引用 `--dsw-alias-interactive-bg-*`，且不许出现 `--dsw-alias-bg-layer`；② 从主题包真 CSS（`DSH_THEME_CSS_PATH` / profile resolve / 本仓 node_modules 三路探测）解析 token 实色，断言浅色下悬停色 ≠ 面板底色、且不是纯白——这条直接钉住「浅色主题下 `bg-layer-2` = 纯白 = 悬停看不见」的历史 bug；③ 分组计数药丸底色必须与分组头常态底不同色（原两者同用 `bg-module-platform`，数字糊在分组头里看不见）。为此把 token 抽取正则从「只收 `--dsw-alias-*`」放宽到「收 `--dsw-*`」——`alias` 大量是 `var(--dsw-static-*)` 的别名，只收 alias 会让 `resolveToken` 在第二跳断掉而假失败 |
@@ -40,7 +43,8 @@
 ## 入口与启动
 
 ```bash
-node probe/probe.mjs      # Host 半边主探针，227 项断言，末尾打印 "probe: 227 项全部通过"
+node probe/probe.mjs      # Host 半边主探针，252 项断言，末尾打印 "probe: 252 项全部通过"
+node probe/modern.mjs     # 新宿主（0.3.0+）路径探针，29 项断言，末尾打印 "modern probe: 29 项全部通过"
 node probe/client.mjs     # 浏览器半边探针，144 项断言，末尾打印 "client probe: 144 项全部通过"
 node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他」残留
 ```
@@ -72,15 +76,15 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 | # | 段 | 覆盖点 |
 | --- | --- | --- |
 | 1 | 默认档过滤 | 默认档保留、`tool_discovery` 恒保留、可发现档被删、插件工具进可发现档 |
-| 2 | 索引段落 | 注册了 `tool-discovery:index`、一句话摘要、含插件工具、带 `<available-tools-index>` 标签头 |
+| 2 | 目录注入（pre-step） | 不注册 system prompt 段落、`inject` 无 systemPrompt、pre-step 注入 `form: catalog` 的 user/message、entries 带名字+摘要、正文 `<available_tools>` 与 entries 同源、宿主 createUserMessage 构造 |
 | 3 | `tool_discovery` 检索与激活 | 名字片段命中、中文意图命中（按说明）、激活回执、激活后进声明、激活只作用于本会话、未命中 `Not found` |
 | 4 | 屏蔽闸 | 工作区屏蔽摘掉默认档工具、guard 拒/放、屏蔽不进索引 |
 | 5 | 工作区覆盖默认档 | 工作区 `default` 把工具提为默认 |
 | 6 | 全局文件覆盖插件配置 | `global.json` 的 `defaultTools`/`blockedTools` 生效、保留名不受屏蔽、guard 同步 |
-| 7 | 索引预算截断 | 预算不够给「还有 N 个未列出」、极小时退成「列不下」计数提示（不静默丢弃） |
+| 7 | 目录预算截断 | 预算不够给「还有 N 个未列出」且 entries 只记实际列出的条目、极小时退成「列不下」计数提示（不静默丢弃） |
 | 8 | 面板路由 | 两条路由注册、数据路由可用并带工作区列表、**注入消耗粗估**（`section` + `message` 进模型、`guiList` 只给 GUI 且不计入合计、预算紧时段落截断而 source 清单全量、关闭态为 0）、写入落盘内容正确、非法 scope 400 |
 | 9 | 无 agent 全局视图 | `workspacePath === null` |
-| 10 | 来源自动感知 | `tool-*`→内核、约定表优先、MCP 按服务器、未捕获→其他、`tool_discovery` 归本插件供应商「工具发现」（不混内核）、内核集合兜底、**先注册后挂钩**的 gitea/qb_/teams/web-search-free 防回归 |
+| 10 | 来源自动感知 | `tool-*`→内核、约定表优先、MCP 按服务器、未捕获→其他、`tool_discovery` 归本插件供应商「工具发现」（不混内核）、内核集合兜底、**先注册后挂钩**的 gitea/qb_/sg-mem/teams/web-search-free 防回归 |
 | 11 | 步级准入闸（0.2.2） | 放行默认档、挡可发现、只放默认+保留名（`length === 3`）、注册表不收窄、激活后下一步进声明、跨会话隔离 |
 | 12 | 准入闸 × 屏蔽 / 子代理 / 降级 | 屏蔽的默认档不进声明、`agent/created` 首步前即收窄、`dispose` 后失败开放、面板报 `installed:true`、全新会话首次 `resolve` 即收窄、老宿主退回瀑布且报 `installed:false` |
 | 13 | 激活持久化（session projection） | 有成对断言：`sessionProjections` 在场时 `inject` 回调执行并注册 unit、激活输出带全量 `activated`、`presentationMeta` 打标签且查询类调用投影空名单、fold 从 `tool/result.meta` 还原、无关事件返回同引用、**新进程（内存空）靠日志 fold 仍让工具进声明**、无服务时 `inject` 挂起且退回纯内存 |
@@ -89,9 +93,11 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 | 16 | 名单新鲜度（默认可用的真含义） | 「策略晚落盘」：`agent/created` 之后才写工作区策略，下一次 `resolve` 就按新策略算（不吃旧名单）；「注册晚到」：`resolve` 之后才注册的工具，在**同一个** toolSet 的 `view()` 里就可见；`tools/change` 要刷新到 `agents.list()` 里的每个 agent；`list()` 抛异常时失败开放；`dispose` 过的 agent 不因 `tools/change` 被重新收窄 |
 | 17 | 面板工具全集作用域 | 工作区视图只并同工作区的活 agent（跨工作区会话作用域工具双向不泄漏）、显式 `workspacePath` 同结论、全局面板仍并全部活 agent、`list()` 滞后的会话按 `sessionId` 也并进来 |
 | 18 | 关闭自动发现（总开关，**卸载等效**） | 关掉后**所有工具（含此前屏蔽名单里的）都直通进声明**、只有 `tool_discovery` 自己消失、索引段落整段为空**且不枚举工具表**（用 `schemas` 调用计数钉住）、guard 只拦入口工具、数据面开关状态与来源、直通行 `origin=none`、`counts.discoverable=0`、工作区跟随/覆盖全局、插件配置关闭、写入路由带与不带 `autoDiscover` 的落盘语义 |
-| 19 | 上下文注入标记 | `agent/created` 就投一条 `user/message`（`source.kind = plugin:tool-discovery` + `injectionVersion` + `discoverable`，由宿主 `createUserMessage` 构造），**正文只有一句说明**（<200 字、不含清单行，模型每轮重发它），**完整清单在 `source.discoverable`**（只给 GUI，不进模型）；**每会话只投一次**（按版本去重，工具后注册/正文变化都不补投），旧版（无版本号 / v1）补投 v2；关闭自动发现与入口屏蔽时不投；预算极紧时正文仍短、source 清单仍全量；`inject` 抛错不穿透且可重试；解析不到宿主构造器时只 warn 一次不投（子进程验证） |
+| 19 | 可发现工具目录注入（pre-step） | 首步注入 `form: catalog` 的 `user/message`（正文 + entries 同源）；无变化不重投；工具晚注册/策略改档发 `update: true`；列表清空发空目录；关闭自动发现/入口屏蔽什么都不发且不调 schemas；恢复会话同 digest 不重投；压缩移出可见面后重投；旧 `plugin:tool-discovery` 消息被忽略并补发 catalog；预算截断 entries 与正文一致；不同 agent 独立；schemas 抛错失败开放；reject 透传；构造器解析失败只 warn 一次（子进程） |
 
 `probe.mjs` 的 `TOOLS` 假表：`read` / `bash` / `web_search` / `mcp__mail__send` / `danger_tool`。
+
+目录注入用例的桩 session 需实现 `seq` / `eventAt()` / `surface.nodes` / `appendMessage()` / `hideNode()`（`makeCatalogSession`），用以模拟宿主的会话历史落日志与压缩。
 
 ## 关键依赖与配置
 
@@ -156,7 +162,7 @@ node probe/universe.mjs   # 分组模拟，打印各供应商分组与「其他�
 
 ## 相关文件清单
 
-- `probe/probe.mjs` — Host 半边主探针（1498 行，227 项断言，19 个用例段）
+- `probe/probe.mjs` — Host 半边主探针（1626 行，252 项断言，19 个用例段）
 - `probe/client.mjs` — 浏览器半边探针（最小 React 桩，743 行 / 144 项断言）
 - `probe/universe.mjs` — 工具全集分组模拟（86 行）
 - `probe/universe-tools.json` — 工具名快照（109 项）

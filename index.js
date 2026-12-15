@@ -46,6 +46,7 @@
  * 投影服务是**可选**依赖：宿主没有 `sessionProjections`（老宿主）时退化成进程内 Map，
  * 与 v0.1 行为一致；有则两者取并集（内存负责本步即时生效，投影负责跨进程恢复）。
  */
+import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
@@ -53,10 +54,9 @@ import { homedir } from 'node:os'
 /** Cordis 插件名（Loader 诊断用）。 */
 export const name = 'tool-discovery'
 
-/** 硬依赖：工具表、提示词、agent 目录、路由载体、信任围栏、工作区登记。 */
+/** 硬依赖：工具表、agent 目录、路由载体、信任围栏、工作区登记。 */
 export const inject = [
   'tools',
-  'systemPrompt',
   'agents',
   'webServer',
   'connection',
@@ -92,41 +92,11 @@ const RESERVED = new Set([TOOL_DISCOVERY, 'run_code'])
  */
 const NEVER_DISCOVERABLE = new Set([TOOL_DISCOVERY])
 
-/** 索引段落在提示词里的名字。 */
-const INDEX_SECTION = 'tool-discovery:index'
-
-/** 投给 GUI 的「上下文注入」标记的 source plugin 名（与 cordis.patch.yml 的插件 id 一致）。 */
-const INJECTION_PLUGIN = 'tool-discovery'
-
 /**
- * 注入标记的 `source.kind`：宿主的「上下文注入」行**直接展示这个裸 kind**，
- * 所以写成 `plugin:tool-discovery`，与 `plugin:openviking-memory` 同款命名。
+ * 插件上下文消息的 `source.kind`：与宿主内置的 `skill-catalog` / `runtime-context`
+ * 同款裸命名（宿主 GUI 的「上下文注入」行直接展示这个 kind）。
  */
-const INJECTION_KIND = `plugin:${INJECTION_PLUGIN}`
-
-/**
- * 注入标记的**格式版本**：每条标记的 `source.injectionVersion` 记它。
- *
- * 去重按这个版本号，不按正文——工具是**陆续注册**的（MCP / 插件 apply 先后不定），
- * 现算正文每步都可能变（多一个工具多一行）。按正文比对会在会话开头连投好几条，
- * 用户看到的就是「每条用户消息都注入一次」。
- *
- * 只有「标记格式本身变了」才 +1：老会话的历史标记版本低，升级后补投一条新格式，
- * 之后稳定。新增字段/改正文结构时记得一起改这里。
- */
-const INJECTION_VERSION = 2
-
-/**
- * 注入标记的正文（**模型可见**，所以必须短）。
- *
- * 完整清单**不放在正文里**：正文是会话消息，每轮随历史重发——96 行工具列表实测
- * 7749 字符 / ≈2171 tokens，每轮都白占上下文（2026-12-14 用户提出）。清单改放
- * `source.discoverable`：`source` 只供宿主记账与 GUI 展示，适配器只把 `content`
- * 发给模型（pi-ai / deepseek 适配器均只读 role/content，实测核实）。
- *
- * 正文也不说「N 个工具」：`agent/created` 那一刻工具可能还没注册完，数字会错着。
- */
-const INJECTION_TEXT = '本会话已开启按需发现：未默认加载的工具在 system prompt 的 <available-tools-index> 段落里（受 indexBudgetChars 截断）；需要时用 tool_discovery 检索或激活。'
+const CATALOG_KIND = 'tool-discovery'
 
 /** 激活集合的 session projection 键。 */
 const ACTIVATION_KEY = 'tool-discovery:activation'
@@ -157,18 +127,30 @@ const DEFAULT_CONFIG = {
   // 自动发现总开关的**全局底**：工作区 `.dsh/tool-policy.json` 的 `autoDiscover`
   // 覆盖它。关掉后整套按需发现停用（详见 {@link makePolicyView} 里的语义注释）。
   autoDiscover: true,
-  indexBudgetChars: 4000,
+  // 上下文里可发现工具目录的字符预算。默认放宽到能容纳当前全量工具 + 一句话摘要；
+  // 超出仍按「摘要 → 只留名字 → 只报数量」降级（仍受用户配置控制）。
+  indexBudgetChars: 12000,
   summaryChars: 80,
   workspacePolicyFile: '.dsh/tool-policy.json',
 }
 
 /**
- * 插件正文：注册索引段落、assemble 瀑布、屏蔽 guard、`tool_discovery` 与两条面板路由。
+ * 插件正文：pre-step 目录注入、assemble 瀑布、屏蔽 guard、`tool_discovery` 与两条面板路由。
  * @param ctx - Host 上下文。
  * @param config - `cordis.patch.yml` 里的插件配置。
  */
 export function apply(ctx, config = {}) {
   const base = normalizeConfig(config)
+
+  /**
+   * 宿主工具表 API 代际。
+   *
+   * DSH 0.2.3-alpha.2 起 `ctx.tools.resolve()` / `schemas()` 被移除（工具执行器改为
+   * 根注册表），工具面收窄改为 per-agent 的 `agent.ctx.tools.restrict()`，枚举改为
+   * `ctx.tools.getAll()`。新宿主走 {@link installRestrictionAdmission}，老宿主保留
+   * 原来那套 `resolve()` 钩子（见 {@link installAdmissionGating}）。
+   */
+  const modernTools = typeof ctx.tools.getAll === 'function'
 
   /** 会话级激活集合：`sessionId → Set<toolName>`（进程内，负责「本步即刻生效」）。 */
   const activations = new Map()
@@ -349,27 +331,71 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  // ---------------------------------------------------------------- 提示词注入
-
-  /** 索引段落位置：排在工具 SDK 段落之前（拿不到就退到 4999）。 */
-  let indexOrder = 4999
-  try {
-    indexOrder = ctx.systemPrompt.getSectionOrder('TOOLS_SDK') - 1
-  } catch {
-    /* 旧核心没有段落目录，用固定值。 */
+  /**
+   * 一个 agent 能看到的工具定义（新宿主含 agent 作用域挂载的项目 MCP 工具）。
+   *
+   * - 新宿主（0.3.0+）：`ctx.tools.getAll()` 给全局注册项，`getAll(agent)` 再补上该
+   *   agent 自己作用域里的贡献。注意 `getAll(agent)` 已经过本插件的 `restrict` 过滤，
+   *   可发现档会被藏掉，所以必须并上无作用域视图，否则目录会越用越空。
+   * - 老宿主：仍用 `ctx.tools.schemas()`。
+   *
+   * 失败一律返回空表（失败开放）：调用方只拿它做策略计算，不能因此让整步失败。
+   *
+   * @param agent - 目标 agent，可为空（只看全局注册项）。
+   * @returns 去重后的工具定义表。
+   */
+  function toolDefinitions(agent) {
+    if (!modernTools) {
+      try {
+        return ctx.tools.schemas(agent)
+      } catch {
+        return []
+      }
+    }
+    const byName = new Map()
+    const add = (list) => {
+      for (const item of list ?? []) {
+        if (item === null || typeof item !== 'object') continue
+        if (typeof item.name !== 'string' || item.name === '') continue
+        if (!byName.has(item.name)) byName.set(item.name, item)
+      }
+    }
+    try {
+      add(ctx.tools.getAll())
+    } catch {
+      /* 根注册表不可用：下面的 per-agent 视图还有机会补上 */
+    }
+    if (agent !== undefined && agent !== null) {
+      try {
+        add(ctx.tools.getAll(agent))
+      } catch {
+        /* 该 agent 没有可用根注册表：保持全局表 */
+      }
+    }
+    return [...byName.values()]
   }
 
-  ctx.effect(() => ctx.systemPrompt.section({
-    name: INDEX_SECTION,
-    order: indexOrder,
-    text: (assembleContext) => {
-      try {
-        return buildIndex(assembleContext?.agent ?? assembleContext?.scope)
-      } catch {
-        return ''
-      }
-    },
-  }), 'tool-discovery: index section')
+  /**
+   * 该 agent 可继承的工具名（含 agent preset / 祖先作用域注册项）。
+   *
+   * restrict({ allow }) 只接受这一集合里的名字；而 getAll(agent) 在限制生效后
+   * 已经看不到被藏起的工具，所以准入与 allow 都必须从这个集合补名字，否则
+   * 预设注册的 read/write/bash 会在第一次收窄后永久消失。
+   *
+   * @param agent - 目标 agent。
+   * @returns 可限制的工具名集合，宿主不支持时 undefined。
+   */
+  function restrictableNames(agent) {
+    if (!modernTools || typeof ctx.tools.names !== 'function') return undefined
+    try {
+      const view = ctx.tools.names(agent)
+      return view?.restrictable instanceof Set ? view.restrictable : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  // ---------------------------------------------------------------- 可发现工具目录注入
 
   /**
    * 从工具表挑出「可发现」档的工具行（档位判定只有这一份）。
@@ -389,116 +415,241 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * 把可发现工具行渲染成索引文本（**段落与注入标记共用这一份**，保证同一套口径）。
+   * 目录条目的稳定摘要（用于判断是否需要重新注入）。
+   * 按完整可发现集合算（含预算外省略的条目），这样工具晚注册/改档都能被发现。
    *
-   * - 默认：受 `indexBudgetChars` 约束，超了先截摘要再截行，最后只报数量（system prompt 用）；
-   * - `full: true`：全部列出，不截断（GUI 可见的注入标记用）。
+   * @param rows - {@link discoverableRows} 的产物。
+   * @returns sha256 十六进制摘要。
+   */
+  function catalogDigest(rows) {
+    const canonical = rows.map((row) => JSON.stringify([row.name, row.summary])).join('\n')
+    return createHash('sha256').update(canonical).digest('hex')
+  }
+
+  /**
+   * 把可发现工具行渲染成模型可见的目录消息正文 + 实际列出的条目。
+   *
+   * - 不修改 system prompt：这段文本只作为插件上下文消息（`form: 'catalog'`）注入；
+   * - 受 `indexBudgetChars` 约束：超了先退成只有名字的行，最后只报数量；
+   * - `entries` 与正文逐条同源（GUI 看的就是模型读到的那份）。
    *
    * @param rows - {@link discoverableRows} 的产物。
    * @param policy - 策略视图。
-   * @param {{ full?: boolean }} [options] - `full` 为真时不受预算截断。
-   * @returns {string} 索引文本；不该注入时为空串。
+   * @param {{ update?: boolean }} [options] - `update` 为真时文案声明「取代更早清单」。
+   * @returns `{ text, entries, omitted }`；不该发布时 `text === ''`。
    */
-  function renderIndex(rows, policy, options = {}) {
-    // 总开关关掉：整套按需发现停用，提示词里一个字都不加（不是「列得更少」，是彻底不处理）。
-    if (policy.autoDiscover === false) return ''
-    if (rows.length === 0) return ''
-    // 入口被屏蔽时索引没有意义：这些工具只能靠 tool_discovery 激活，而它已经调不到了，
-    // 再列一遍只会让模型看到一堆「有名字但拿不到」的条目。
-    if (policy.bucketOf(TOOL_DISCOVERY) === 'blocked') return ''
-    const header = [
-      '<available-tools-index>',
-      '下面这些工具没有默认加载，模型看不到它们的完整定义。需要时先调 tool_discovery（query 或 name），',
-      '确认后带 activate:true 再调一次，工具就会出现在你的声明里。',
-    ].join('\n')
-    const footer = '</available-tools-index>'
-    // 完整清单：每一行都列出，不截摘要、不截行（注入标记用）。
-    if (options.full === true) {
-      return [header, ...rows.map((row) => formatRow(row)), footer].join('\n')
-    }
+  function renderCatalog(rows, policy, options = {}) {
+    if (policy.autoDiscover === false) return { text: '', entries: [], omitted: 0 }
+    if (policy.bucketOf(TOOL_DISCOVERY) === 'blocked') return { text: '', entries: [], omitted: 0 }
+    if (rows.length === 0) return { text: '', entries: [], omitted: 0 }
+    const update = options.update === true
+    const intro = update
+      ? '可发现工具清单已变化；这份清单取代本会话中所有更早的可发现工具清单。'
+      : '以下工具未默认加载，模型看不到它们的完整定义。需要时先调 tool_discovery（query 或 name），确认后带 activate:true 再调一次，工具就会出现在你的声明里。'
+    const header = ['<system-reminder>', intro, '', '<available_tools>'].join('\n')
+    const footer = '</available_tools>\n</system-reminder>'
     const budget = policy.budgetChars
-    const packed = packRows(rows, budget - header.length - footer.length, true)
+    const available = Math.max(0, budget - header.length - footer.length - 2)
+    let withSummary = true
+    let packed = packRows(rows, available, true)
     // 预算紧到连一条带摘要的行都放不下时，退成「只有名字」的行；再放不下就只报数量。
-    const fallback = packed.lines.length === 0 ? packRows(rows, budget - header.length - footer.length, false) : packed
-    const chosen = packed.lines.length === 0 ? fallback : packed
-    if (chosen.lines.length === 0) {
-      return [header, `（本工作区可发现工具 ${rows.length} 个，索引预算 ${budget} 字符列不下；用 tool_discovery 按关键词检索。）`, footer].join('\n')
+    if (packed.lines.length === 0) {
+      withSummary = false
+      packed = packRows(rows, available, false)
     }
-    const tail = chosen.omitted > 0
-      ? [`（还有 ${chosen.omitted} 个未列出；完整清单见本会话的 plugin:tool-discovery 注入条目，或直接调 tool_discovery 检索。）`, footer]
-      : [footer]
-    return [header, ...chosen.lines, ...tail].join('\n')
+    if (packed.lines.length === 0) {
+      return {
+        text: [header, `（本工作区可发现工具 ${rows.length} 个，目录预算 ${budget} 字符列不下；用 tool_discovery 按关键词检索。）`, footer].join('\n'),
+        entries: [],
+        omitted: rows.length,
+      }
+    }
+    const tail = packed.omitted > 0
+      ? [`（还有 ${packed.omitted} 个工具未列出；可用 tool_discovery 按关键词检索。）`]
+      : []
+    return {
+      text: [header, ...packed.lines, ...tail, footer].join('\n'),
+      entries: packed.chosen.map((row) => ({
+        name: row.name,
+        description: withSummary ? row.summary : '',
+      })),
+      omitted: packed.omitted,
+    }
   }
 
   /**
-   * 现算一条 agent 的可发现工具索引文本（只读策略与注册表，不注入、无副作用）。
-   * @param agent - 当前组装的 agent，可为空。
-   * @param {{ full?: boolean }} [options] - `full` 为真时不受预算截断。
-   * @returns {string} 索引文本；没有可发现工具时为空串（段落自动消失）。
+   * 读取一个 catalog source 的 entries；不是本插件的 catalog 则返回 undefined。
+   * @param source - 消息 source。
+   * @returns `[{ name, description }]` 或 undefined。
    */
-  function computeIndexText(agent, options = {}) {
-    if (agent === undefined || agent === null) return ''
-    const policy = policyFor(agent)
-    if (policy.autoDiscover === false) return ''
-    let schemas
-    try {
-      schemas = ctx.tools.schemas(agent)
-    } catch {
-      return ''
+  function readCatalogEntries(source) {
+    if (source?.kind !== CATALOG_KIND || source?.form !== 'catalog') return undefined
+    const list = source.entries
+    if (!Array.isArray(list)) return undefined
+    const entries = []
+    for (const item of list) {
+      if (item === null || typeof item !== 'object') return undefined
+      if (typeof item.name !== 'string' || item.name === '' || typeof item.description !== 'string') return undefined
+      entries.push({ name: item.name, description: item.description })
     }
-    return renderIndex(discoverableRows(policy, schemas), policy, options)
+    return entries
   }
 
   /**
-   * 索引段落入口：现算正文，非空时顺带补投 GUI 可见的「上下文注入」标记。
-   *
-   * 兜底触发点：`agent/created` 那一刻工具可能还没注册齐（算出空索引），
-   * 等第一次真正产出非空索引时由这里补。
-   *
-   * @param agent - 当前组装的 agent。
-   * @returns {string} 索引段落文本；没有可发现工具时为空串。
+   * 一份 catalog source 的 digest：优先用 source 上记的（含预算外省略的变化）。
+   * @param source - 消息 source。
+   * @returns 摘要或 undefined。
    */
-  function buildIndex(agent) {
-    const text = computeIndexText(agent)
-    if (text === '') return ''
-    try {
-      offerIndexAnnouncement(agent)
-    } catch {
-      /* 可见性标记失败不影响索引本身 */
-    }
-    return text
+  function digestOfCatalogSource(source) {
+    if (typeof source?.digest === 'string' && source.digest !== '') return source.digest
+    const entries = readCatalogEntries(source)
+    if (entries === undefined) return undefined
+    return createHash('sha256')
+      .update(entries.map((entry) => JSON.stringify([entry.name, entry.description])).join('\n'))
+      .digest('hex')
   }
 
   /**
-   * 现算可发现工具名单并尝试投一条 GUI 可见的「上下文注入」标记。
+   * 会话历史里最后一份本插件 catalog 的状态（供 pre-step 去重）。
    *
-   * 标记与段落同源（同一套档位判定：`discoverableRows` → `renderIndex`），但清单放
-   * `source` 里、不占模型上下文；正文只留一句说明。
+   * 与 skill-catalog 同款：查 visible surface 里最后一份；若旧目录被压缩移出可见面，
+   * `visibleDigest` 为空、`published` 仍为真，下一步会重投。
    *
    * @param agent - 目标 agent。
-   * @returns {void}
+   * @returns `{ visibleDigest?: string, published: boolean }`。
    */
-  function offerIndexAnnouncement(agent) {
-    if (agent === undefined || agent === null) return
+  function catalogHistory(agent) {
+    const session = agent?.session
+    let published = false
+    if (session === null || typeof session !== 'object') return { published }
+    try {
+      const nodes = session.surface?.nodes
+      const visible = nodes !== undefined && nodes !== null && typeof nodes[Symbol.iterator] === 'function'
+        ? new Set(nodes)
+        : undefined
+      if (typeof session.eventAt === 'function' && Number.isInteger(session.seq)) {
+        for (let i = session.seq - 1; i >= 0; i -= 1) {
+          const event = session.eventAt(i)
+          if (event?.type !== 'user/message') continue
+          const digest = digestOfCatalogSource(event.data?.source)
+          if (digest === undefined) continue
+          published = true
+          if (visible === undefined || visible.has(event.seq)) return { visibleDigest: digest, published }
+        }
+        return { published }
+      }
+      // 老会话 API 兜底：ownEvents / snapshotEvents / events。
+      let events = []
+      if (typeof session.ownEvents === 'function') events = session.ownEvents() ?? []
+      else if (typeof session.snapshotEvents === 'function') events = session.snapshotEvents() ?? []
+      else if (Array.isArray(session.events)) events = session.events
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const event = events[i]
+        if (event?.type !== 'user/message') continue
+        const digest = digestOfCatalogSource(event.data?.source)
+        if (digest === undefined) continue
+        published = true
+        return { visibleDigest: digest, published }
+      }
+    } catch {
+      /* 读不到历史按「没发布过」处理，由调用方决定是否注入 */
+    }
+    return { published }
+  }
+
+  /**
+   * 当前步已带的本插件 catalog（防重试/多个 waterfall 重复注入）。
+   * @param messages - 本步 messages。
+   * @returns `{ digest }` 或 undefined。
+   */
+  function catalogInMessages(messages) {
+    for (const message of messages ?? []) {
+      const digest = digestOfCatalogSource(message?.source)
+      if (digest !== undefined) return { digest }
+    }
+    return undefined
+  }
+
+  /**
+   * 构造本步要注入的可发现工具目录消息；不需要注入时返回 undefined。
+   *
+   * 流程：策略 + 工具表 → rows → digest → 与会话历史 / 本步已有目录比较 →
+   * 变化时用宿主 `createUserMessage` 构造 `form: 'catalog'` 的上下文消息。
+   * 关闭自动发现或入口被屏蔽时不枚举工具表；若历史上发布过旧目录，发一条空目录撤回。
+   *
+   * @param agent - 当前 agent。
+   * @param messages - 本步已带的 messages（decision.messages）。
+   * @returns {Promise<object | undefined>} user/message 或 undefined。
+   */
+  async function buildCatalogMessage(agent, messages) {
+    if (agent === undefined || agent === null) return undefined
     let policy
     try {
       policy = policyFor(agent)
     } catch {
-      return
+      return undefined
     }
-    if (policy.autoDiscover === false) return
-    // 入口被屏蔽时清单没有意义：这些工具只能靠 tool_discovery 激活，它已经调不到了。
-    if (policy.bucketOf(TOOL_DISCOVERY) === 'blocked') return
-    let schemas
-    try {
-      schemas = ctx.tools.schemas(agent)
-    } catch {
-      return
-    }
+    // 关闭自动发现 / 入口被屏蔽 = 本插件整体退出：什么都不注入（用户拍板），
+    // 也不枚举工具表（关闭态不该再碰上下文/工具面）。
+    if (policy.autoDiscover === false || policy.bucketOf(TOOL_DISCOVERY) === 'blocked') return undefined
+    const history = catalogHistory(agent)
+    const inMessages = catalogInMessages(messages)
+    const published = history.published || inMessages !== undefined
+    const schemas = toolDefinitions(agent)
     const rows = discoverableRows(policy, schemas)
-    if (rows.length === 0) return
-    announceIndex(agent, rows.map((row) => row.name))
+    const rendered = renderCatalog(rows, policy, { update: published })
+    const digest = catalogDigest(rows)
+    if (history.visibleDigest !== undefined && history.visibleDigest === digest) return undefined
+    if (inMessages !== undefined && inMessages.digest === digest) return undefined
+    let text = rendered.text
+    let entries = rendered.entries
+    if (text === '') {
+      // 开启态但没有可发现工具：只有历史上发过目录时才发一条空清单（作废旧清单）。
+      if (!published) return undefined
+      text = '<system-reminder>\n当前没有可供按需激活的工具；本会话中更早发布的可发现工具清单作废。\n</system-reminder>'
+      entries = []
+    }
+    let createUserMessage
+    try {
+      createUserMessage = await resolveCreateUserMessage()
+    } catch {
+      createUserMessage = null
+    }
+    if (typeof createUserMessage !== 'function') {
+      if (!createUserMessageWarned) {
+        createUserMessageWarned = true
+        ctx.logger?.warn?.('tool-discovery: 解析不到宿主的 @deepseek-ai/dsh-llm，跳过可发现工具目录注入（其余策略不受影响）')
+      }
+      return undefined
+    }
+    return createUserMessage({
+      content: [{ type: 'text', text }],
+      source: {
+        kind: CATALOG_KIND,
+        form: 'catalog',
+        entries,
+        ...(published ? { update: true } : {}),
+        digest,
+      },
+    })
   }
+
+  // 每步 pre-step 在 system prompt 之后注入插件上下文消息（不修改 system prompt）。
+  // 失败开放：任何异常都原样返回 decision。
+  ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+    const decision = await next()
+    if (decision?.kind !== 'enter') return decision
+    signal?.throwIfAborted?.()
+    let message
+    try {
+      message = await buildCatalogMessage(agent, decision.messages)
+    } catch {
+      return decision
+    }
+    if (message === undefined) return decision
+    signal?.throwIfAborted?.()
+    return { ...decision, messages: [...decision.messages, message] }
+  })
 
   // ---------------------------------------------------------------- 步级准入闸
 
@@ -509,8 +660,8 @@ export function apply(ctx, config = {}) {
    */
   const admitted = new WeakMap()
 
-  /** 准入闸安装状态：`installed === false` 表示宿主没有 `tools.resolve`。 */
-  const admission = installAdmissionGating(ctx)
+  /** 准入闸安装状态：`installed === false` 表示宿主既没有 per-agent 限制也没有 `tools.resolve`。 */
+  const admission = modernTools ? installRestrictionAdmission(ctx) : installAdmissionGating(ctx)
   ctx.effect(() => () => admission.restore(), 'tool-discovery: admission gate')
   // 第一个步级准入可能早于任何一次组装：让闸门自己现算名单。
   admission.setResolver((agent) => { syncAdmission(agent) })
@@ -530,16 +681,17 @@ export function apply(ctx, config = {}) {
     let names
     try {
       const policy = policyFor(agent)
-      let schemas = []
-      try {
-        // 不给 toolSet：读注册表全集，避免与闸门互相递归。
-        schemas = ctx.tools.schemas(agent)
-      } catch {
-        schemas = []
-      }
+      // 读注册表全集（新宿主会并上 agent 作用域贡献），避免与闸门互相递归。
+      const schemas = toolDefinitions(agent)
+      // 预设/祖先作用域注册的工具（read/write/bash 等）不在无作用域 getAll() 里，
+      // 但它们是 restrict.allow 的合法名字；不并进来会把默认档一起藏掉。
+      const restrictable = restrictableNames(agent)
       names = new Set()
       for (const schema of schemas) {
         if (policy.bucketOf(schema.name) === 'default') names.add(schema.name)
+      }
+      for (const name of restrictable ?? []) {
+        if (policy.bucketOf(name) === 'default') names.add(name)
       }
       for (const name of RESERVED) {
         // 保留名默认恒进准入；但 tool_discovery 现在允许被屏蔽——用户明确要关掉
@@ -554,6 +706,30 @@ export function apply(ctx, config = {}) {
     admitted.set(agent, names)
     admission.setAllowed(agent, names)
     return names
+  }
+
+  /**
+   * 面板改完策略后，让所有活 agent 的准入名单立刻按新策略重算。
+   *
+   * 新宿主的可见集由 per-agent `restrict` 决定，而它在模型步骤开始前就被捕获：
+   * 只等下一步组装再算会整整晚一步。这里同步换掉限制，下一步就按新策略裁。
+   *
+   * @returns 无返回值；单个 agent 算不出来不影响其余 agent。
+   */
+  function refreshLiveAgents() {
+    let agents = []
+    try {
+      agents = ctx.agents.list()
+    } catch {
+      return
+    }
+    for (const agent of agents) {
+      try {
+        syncAdmission(agent)
+      } catch {
+        /* 失败开放：宁可多给工具，也不让面板保存失败 */
+      }
+    }
   }
 
   // 宿主 0.2.2 起 `assemble` 的返回值由宿主自己拼 tools，瀑布改它无效；
@@ -577,32 +753,7 @@ export function apply(ctx, config = {}) {
     return result
   })
 
-  // ---------------------------------------------------------------- 上下文注入标记
-
-  /*
-   * 索引正文走 `systemPrompt.section`，宿主把它拼进 system prompt 正文，
-   * **不会出现在 GUI 的「上下文注入」列表里**（那份列表只列 `user/message` 事件）。
-   * 用户判断「有没有注入」看的就是那份列表，所以这里再用 `agent.inject` 投一条同源消息：
-   * 正文只有一句「索引在哪、怎么用」，索引本身仍由段落按当前策略现算——
-   * 不复制索引正文，也就不会两处口径打架。
-   *
-   * 两个触发点共用一个幂等入口 {@link announceIndex}：
-   * 1. `agent/created`：赶在第一步之前入队，用户发的第一条消息就能在 GUI 看到
-   *    （与 OpenViking 记忆插件投启动画像同款时机）；
-   * 2. 首次产出非空索引时兜底：创建那一刻工具还没注册齐（算出来 0 个）时由这里补。
-   *
-   * 去重读**会话历史**（`user/message` 里已有同 kind 的事件），不是只看进程内集合：
-   * 恢复会话 / 重启宿主后不会再投第二遍。
-   */
-
-  /** 进程内快路径：agent → 已经投递成功的标记版本（已达到当前版本就不再投）。 */
-  const announcedVersions = new WeakMap()
-
-  /** 正在投递中的 agent：同一轮多次组装并发时只投一条。 */
-  const announcingAgents = new WeakSet()
-
-  /** 已经报过「投递失败」的 agent，避免每个 step 刷同一条 warn。 */
-  const announceFailedAgents = new WeakSet()
+  // ---------------------------------------------------------------- 宿主消息构造器
 
   /** `createUserMessage` 解析失败的 warn 只报一次（同一进程里解析结果不会变）。 */
   let createUserMessageWarned = false
@@ -611,7 +762,7 @@ export function apply(ctx, config = {}) {
   let createUserMessagePromise
 
   /**
-   * 解析宿主自己的 `createUserMessage`。
+   * 解析宿主自己的 `createUserMessage`（构造可发现工具目录消息用）。
    *
    * 本插件可能是 `link:` 安装（模块真实路径在仓库目录，不在 profile 的 node_modules 下），
    * 从模块自身位置 ``import('@deepseek-ai/dsh-llm')`` 会 `ERR_MODULE_NOT_FOUND`；
@@ -621,8 +772,8 @@ export function apply(ctx, config = {}) {
    * 2. 宿主进程入口（`process.argv[1]`）那棵依赖树 —— 运行中的宿主必然依赖 dsh-llm；
    * 3. `$DSH_HOME/profiles/node_modules` —— profile 级依赖树（OpenViking 就是从这儿解析到的）。
    *
-   * 全失败时返回 `null` 并放弃标记：消息的身份/冻结不变量归宿主所有，
-   * 手搓一个「同形状」对象不如不做（v0.3.2 之前就是这么静默丢的）。
+   * 全失败时返回 `null` 并放弃注入：消息的身份/冻结不变量归宿主所有，
+   * 手搓一个「同形状」对象不如不做。
    *
    * @returns {Promise<((input: object) => object) | null>} 构造器，或 null。
    */
@@ -660,120 +811,8 @@ export function apply(ctx, config = {}) {
     return createUserMessagePromise
   }
 
-  // 启动期预热：拿到宿主构造器要动态 import，先解析掉，`agent/created` 时就不用等
-  // （用户可能在会话建好后立刻发第一条消息，别让投递晚于第一步的 inbox 取用）。
+  // 启动期预热：拿到宿主构造器要动态 import，先解析掉，第一步 pre-step 时就不用等。
   void resolveCreateUserMessage()
-
-  /**
-   * 一条消息是不是本插件投的索引标记。
-   * @param message - 消息对象或 `user/message` 事件数据。
-   * @returns {boolean} 命中 `plugin:tool-discovery` 时为真。
-   */
-  function isIndexAnnouncement(message) {
-    return message?.source?.kind === INJECTION_KIND
-  }
-
-  /**
-   * 会话历史与待投队列里已有的标记版本（取最高）。
-   *
-   * `session.ownEvents()` 与 OpenViking 同款：只算本会话自己的事件，不含 seed/继承前缀；
-   * 老宿主没有这个 API 时退回 `session.events` 并跳过 `header.seedLength`。
-   *
-   * 只看 `source.injectionVersion`，**不看正文**：工具陆续注册会让正文每步都变，
-   * 按正文比会连投多条（2026-12-13 用户报「每条用户消息都注入」的根因）。
-   * 没有该字段的老标记算版本 0——升级后会补投一次新格式，然后稳定。
-   *
-   * @param agent - 目标 agent。
-   * @returns {number} 已投的最高版本；没有标记时 0。
-   */
-  function injectedVersionOf(agent) {
-    const versionOf = (message) => {
-      const version = message?.source?.injectionVersion
-      return Number.isInteger(version) && version > 0 ? version : 0
-    }
-    const session = agent?.session
-    let events = []
-    try {
-      events = typeof session?.ownEvents === 'function'
-        ? session.ownEvents()
-        : (session?.events ?? []).slice(session?.header?.seedLength ?? 0)
-    } catch {
-      events = []
-    }
-    let version = 0
-    for (const event of events) {
-      if (event?.type !== 'user/message' || !isIndexAnnouncement(event.data)) continue
-      version = Math.max(version, versionOf(event.data))
-    }
-    const inbox = agent?.inbox
-    for (const list of [inbox?.nextTurn, inbox?.nextStep]) {
-      for (const message of list ?? []) {
-        if (isIndexAnnouncement(message)) version = Math.max(version, versionOf(message))
-      }
-    }
-    return version
-  }
-
-  /**
-   * 投一条 GUI 可见的「上下文注入」标记（幂等 + 失败开放）。
-   *
-   * 正文是固定的一句说明（{@link INJECTION_TEXT}，模型可见）；**完整清单放
-   * `source.discoverable`**（GUI 展开可见，不进模型上下文）。
-   *
-   * **每个会话只投一次**（按 {@link INJECTION_VERSION} 去重）：工具陆续注册会让清单每步
-   * 都变，绝不按内容补投，否则就是「每条用户消息都注入」。升级标记格式时才补一条。
-   *
-   * 失败只 warn 一次、不占位，下一步还能重试，且不影响索引段落 / 准入闸。
-   *
-   * @param agent - 目标 agent。
-   * @param names - 可发现工具名（空数组直接跳过，不把空清单说成已注入）。
-   * @returns {void}
-   */
-  function announceIndex(agent, names) {
-    if (!agent || typeof agent.inject !== 'function') return
-    if (!Array.isArray(names) || names.length === 0) return
-    if (announcingAgents.has(agent)) return
-    // 快路径：本进程已确认投过当前版本，连会话历史都不用翻（每一步组装都会走到这里）。
-    if ((announcedVersions.get(agent) ?? 0) >= INJECTION_VERSION) return
-    // 构造器已经解析失败过：同一进程里不会再变，别每个 step 都白跑一趟。
-    if (createUserMessageWarned) return
-    if (injectedVersionOf(agent) >= INJECTION_VERSION) {
-      // 恢复会话 / 重启后已有同版本标记：记进快路径，之后不再翻历史。
-      announcedVersions.set(agent, INJECTION_VERSION)
-      return
-    }
-    announcingAgents.add(agent)
-    void (async () => {
-      try {
-        const createUserMessage = await resolveCreateUserMessage()
-        if (createUserMessage === null) {
-          if (!createUserMessageWarned) {
-            createUserMessageWarned = true
-            ctx.logger?.warn?.('tool-discovery: 解析不到宿主的 @deepseek-ai/dsh-llm，跳过「上下文注入」标记（索引段落本身不受影响）')
-          }
-          return
-        }
-        agent.inject(createUserMessage({
-          content: [{ type: 'text', text: INJECTION_TEXT }],
-          source: {
-            kind: INJECTION_KIND,
-            plugin: INJECTION_PLUGIN,
-            injectionVersion: INJECTION_VERSION,
-            // GUI 展开时看这一行；顿号连接，避免 JSON 数组把界面撑成一行裸 JSON。
-            discoverable: names.join('、'),
-          },
-        }))
-        announcedVersions.set(agent, INJECTION_VERSION)
-      } catch (error) {
-        if (!announceFailedAgents.has(agent)) {
-          announceFailedAgents.add(agent)
-          ctx.logger?.warn?.(`tool-discovery: 「上下文注入」标记投递失败（索引段落本身不受影响）: ${String(error)}`)
-        }
-      } finally {
-        announcingAgents.delete(agent)
-      }
-    })()
-  }
 
   // 新 agent（子代理 / teammate）在它自己的第一步 `resolve` 之前把闸门装好，
   // 否则第一次步级准入会拿到没被收窄的全集。
@@ -782,14 +821,6 @@ export function apply(ctx, config = {}) {
       syncAdmission(agent)
     } catch {
       /* 建闸失败不影响 agent 创建 */
-    }
-    // 赶在第一步之前把注入标记排进待投队列：宿主在第一步的 pre-step 就会取走，
-    // 用户发的第一条消息就能在 GUI 看到完整的可发现工具清单。工具此刻可能还没
-    // 注册齐（算出空索引），那时交给 buildIndex 的兜底触发。
-    try {
-      offerIndexAnnouncement(agent)
-    } catch {
-      /* 可见性标记失败不影响 agent 创建 */
     }
   })
 
@@ -840,10 +871,10 @@ export function apply(ctx, config = {}) {
   ctx.tools.register({
     name: TOOL_DISCOVERY,
     description:
-      'Discover tools that are not loaded by default. Every tool the model does not see is listed ' +
-      'in <available-tools-index> with a one-line summary; call tool_discovery with a name fragment or a ' +
-      'plain-language intent to inspect matches, then call it again with activate:true to load the ' +
-      'tool into your declaration. Blocked tools never appear here.',
+      'Discover tools that are not loaded by default. Discoverable tools are published in the ' +
+      'injected <available_tools> catalog with a one-line summary; call tool_discovery with a name ' +
+      'fragment or a plain-language intent to inspect matches, then call it again with activate:true ' +
+      'to load the tool into your declaration. Blocked tools never appear here.',
     parameters: {
       type: 'object',
       properties: {
@@ -954,12 +985,7 @@ export function apply(ctx, config = {}) {
    * @returns `[{ name, summary, description }]`，按名字排序。
    */
   function discoverableSchemas(agent, policy) {
-    let schemas = []
-    try {
-      schemas = ctx.tools.schemas(agent)
-    } catch {
-      schemas = []
-    }
+    const schemas = toolDefinitions(agent)
     const rows = []
     for (const schema of schemas) {
       if (RESERVED.has(schema.name)) continue
@@ -989,38 +1015,27 @@ export function apply(ctx, config = {}) {
   }), `tool-discovery: POST ${ROUTE_PREFIX}/policy`)
 
   /**
-   * 估一条视图的注入消耗：提示词段落（受预算截断）+ 完整清单（会话里的标记消息）。
+   * 估一条视图的注入消耗：可发现工具目录（插件上下文消息，进模型、随历史每轮重发）。
    *
    * @param policy - 该视图的策略。
    * @param tools - 数据面工具表（含 `bucket` 与 `summary`）。
    * @returns {{ available: boolean, tools: number, budgetChars: number, truncated: boolean,
-   *   section: { chars: number, approxTokens: number },
-   *   full: { chars: number, approxTokens: number },
+   *   catalog: { chars: number, approxTokens: number, tools: number },
    *   totalApproxTokens: number }} 消耗描述。
    */
   function describeInjectionCost(policy, tools) {
     const rows = tools
       .filter((tool) => tool.bucket === 'discoverable' && !RESERVED.has(tool.name))
       .map((tool) => ({ name: tool.name, summary: tool.summary }))
-    const sectionText = renderIndex(rows, policy, { full: false })
-    const sectionTokens = estimateTokens(sectionText)
-    const messageTokens = estimateTokens(INJECTION_TEXT)
-    /** 文本里实际列出的工具行数（`- name — summary`）。 */
-    const listedOf = (text) => text.split('\n').filter((line) => line.startsWith('- ')).length
-    const guiList = rows.map((row) => row.name).join('、')
+    const rendered = renderCatalog(rows, policy, { update: false })
+    const tokens = estimateTokens(rendered.text)
     return {
-      available: sectionText !== '' || rows.length > 0,
+      available: rendered.text !== '',
       tools: rows.length,
       budgetChars: policy.budgetChars,
-      // 段落被截断了才需要提示「完整清单在 source 里」。
-      truncated: sectionText.includes('个未列出') || sectionText.includes('列不下'),
-      section: { chars: sectionText.length, approxTokens: sectionTokens, tools: listedOf(sectionText) },
-      // 注入消息的**正文**（模型每轮可见）：句固定说明，几十字。
-      message: { chars: INJECTION_TEXT.length, approxTokens: messageTokens },
-      // 完整清单只在 `source.discoverable` 里给 GUI 看，**不进模型上下文**。
-      guiList: { chars: guiList.length, tools: rows.length },
-      // 真正进模型的每轮开销 = 段落 + 注入正文。
-      totalApproxTokens: sectionTokens + messageTokens,
+      truncated: rendered.omitted > 0,
+      catalog: { chars: rendered.text.length, approxTokens: tokens, tools: rendered.entries.length },
+      totalApproxTokens: tokens,
     }
   }
 
@@ -1052,13 +1067,7 @@ export function apply(ctx, config = {}) {
       // 角标——那个工具在 B 工作区的会话里根本不存在，改它只会得到一个无效档位。
       const universe = new Map()
       const collect = (scopeAgent) => {
-        let schemas = []
-        try {
-          schemas = ctx.tools.schemas(scopeAgent)
-        } catch {
-          schemas = []
-        }
-        for (const schema of schemas) {
+        for (const schema of toolDefinitions(scopeAgent)) {
           if (!universe.has(schema.name)) universe.set(schema.name, schema)
         }
       }
@@ -1129,9 +1138,9 @@ export function apply(ctx, config = {}) {
           discoverable: tools.filter((tool) => tool.bucket === 'discoverable').length,
           blocked: tools.filter((tool) => tool.bucket === 'blocked').length,
         },
-        // 注入消耗的粗估：面板据此提示「这套索引大概占多少上下文」。
-        // 两段都进每一轮请求——段落每步现算、完整清单在会话历史里被重发，
-        // 所以合计 ≈ 每轮固定开销。用面板同一份工具表算，保证与列表口径一致。
+        // 注入消耗的粗估：面板据此提示「这份可发现工具目录大概占多少上下文」。
+        // 目录作为插件上下文消息注入会话历史，随每轮请求重发；用面板同一份工具表
+        // 算，保证与列表口径一致。
         injection: describeInjectionCost(policy, tools),
         // 准入闸是否真的装上：宿主 < 0.2.2 没有 tools.resolve，只能靠老的
         // 瀑布过滤；面板据此提示「隐藏功能当前是降级态」。
@@ -1178,6 +1187,7 @@ export function apply(ctx, config = {}) {
       writeJsonAtomic(file, serializePolicy(scope, value))
       globalCache = { stamp: '', value: undefined }
       workspaceCache.delete(file)
+      refreshLiveAgents()
       sendJson(res, 200, { ok: true, scope, path: file })
     } catch (error) {
       sendJson(res, 400, { ok: false, error: 'write-failed', message: messageOf(error) })
@@ -1235,6 +1245,9 @@ export function apply(ctx, config = {}) {
    * @returns 是否已经应答。
    */
   function rejectUntrusted(req, res) {
+    // 0.3.0 起 `connection.requestRejection` 被路由的 `auth` 策略取代（默认 required），
+    // 手工再拒一次只会把所有面板请求打成 403。老宿主仍走原来的围栏。
+    if (typeof ctx.connection?.requestRejection !== 'function') return false
     let rejection
     try {
       rejection = ctx.connection.requestRejection(req)
@@ -1260,7 +1273,7 @@ export function apply(ctx, config = {}) {
  *   用户此前写进屏蔽名单的名字同样直通：插件退出后它无权再收窄任何东西
  *   （2026-12-07 用户拍板：「相当于插件被卸载」，不是「换成屏蔽」）。
  * - 只有 `tool_discovery` 自己消失（见下）——它是本插件的入口，插件退出了入口自然不存在。
- * - 不再生成 `<available-tools-index>` 段落（`buildIndex` 直接返回空串），
+ * - 不再注入可发现工具目录（不修改 system prompt，也不再注入插件上下文消息），
  *   也不再有任何激活状态参与判定。
  *
  * 为什么入口工具必须跟着消失：只要 `tool_discovery` 还在声明里，模型就仍可能调它、
@@ -1473,6 +1486,10 @@ const VENDOR_RULES = [
   { vendor: 'cron', label: 'cron', names: ['cron'], prefixes: ['cron_'] },
   { vendor: 'debug-web', label: 'debug-web', names: ['dsh_debug_web'] },
   { vendor: 'setting-pro', label: 'setting-pro', prefixes: ['dsh_restart_'] },
+  // 简单记忆插件（@dongasai/dsh-sg-mem-client，行 id `decision`）：
+  // 记忆 12 件套 + 通用决策 ask + 已发布技能检索（skill_list / skill_read / skill_search）。
+  // 这些工具在 boot 早期就注册，register 拦截常常错过，必须靠约定表兜住。
+  { vendor: 'sg-mem-client', label: '简单记忆', prefixes: ['memory_'], names: ['ask', 'skill_list', 'skill_read', 'skill_search'] },
   // 第三方插件：@wuzhican/dsh-qbittorrent（挂载 id `qbittorrent`）的 `qb_*` 全家
   { vendor: 'qbittorrent', label: 'qbittorrent', prefixes: ['qb_'] },
   // Host 第一方能力家族（拆出单列比全塞「内核」更利于管理）
@@ -1571,6 +1588,76 @@ function hookRegisterSource(ctx, sourceMap) {
 }
 
 /**
+ * 新宿主（DSH 0.3.0+）的准入闸：用 per-agent `agent.ctx.tools.restrict()` 收窄继承工具。
+ *
+ * 0.2.3-alpha.2 移除了 `ToolsService.resolve()` 与 `schemas()`，模型声明直接来自
+ * `ToolStep.capture(ctx.tools, agent)`（即 `getAll(agent)`）。因此「隐藏工具」只能
+ * 通过该 agent 作用域的限制实现：注册表会保证声明、查找、执行三者对齐，也不需要
+ * 再包宿主的任何方法。
+ *
+ * 关键约束：
+ *
+ * - `restrict()` 只作用于**继承来的**工具；agent 自己作用域里的注册（项目 MCP）不受
+ *   allow/deny 过滤，这是宿主语义，无法用本插件收窄。
+ * - `allow` 里的名字必须已经在该 agent 可继承的注册表里，否则 `restrict()` 抛错；
+ *   所以先用无作用域 `getAll()` 兜一遍，只提交真实存在的名字。
+ * - 限制变化会同步触发 `tools/change`，而监听器又可能回调 {@link syncAdmission}：
+ *   这里用 `pendingKey` 在 `restrict()` 返回前就登记目标名单，避免递归重入。
+ *
+ * @param ctx - Host 上下文。
+ * @returns 与 {@link installAdmissionGating} 同形状的闸门对象（`installed: true`）。
+ */
+function installRestrictionAdmission(ctx) {
+  /** `agent → { key?, pendingKey?, dispose? }`：当前生效的限制与其目标名单。 */
+  const live = new Map()
+  return {
+    installed: true,
+    /**
+     * 把名单落成该 agent 的 allow 掩码。
+     * @param agent - 目标 agent。
+     * @param names - 允许模型看见的完整名单（含 agent 作用域工具，落盘时自动过滤）。
+     */
+    setAllowed(agent, names) {
+      if (agent === undefined || agent === null) return
+      if (agent.ctx === undefined || agent.ctx === null) return
+      if (typeof agent.ctx.tools?.restrict !== 'function') return
+      const view = typeof ctx.tools.names === 'function' ? ctx.tools.names(agent) : undefined
+      if (!(view?.restrictable instanceof Set)) return
+      const inherited = view.restrictable
+      // `run_code` 是 PTC 传输层入口，`restrict()` 明确禁止点名它。
+      const allow = [...names].filter((name) => name !== 'run_code' && inherited.has(name)).sort()
+      const key = allow.join('\n')
+      const current = live.get(agent)
+      if (current?.key === key || current?.pendingKey === key) return
+      // 先登记目标：`restrict()` 内部会同步发 `tools/change`，监听器可能立刻回到这里。
+      live.set(agent, { ...current, pendingKey: key })
+      let dispose
+      try {
+        dispose = agent.ctx.tools.restrict({ allow })
+      } catch {
+        // 名单里有尚未注册的名字（注册表刚变动）就放弃这一轮，等下一次 tools/change 重算。
+        live.set(agent, { key: current?.key, dispose: current?.dispose })
+        return
+      }
+      // 新旧限制取交集，先装新的再拆旧的，中间没有窗口。
+      current?.dispose?.()
+      live.set(agent, { key, dispose })
+    },
+    setResolver() { /* 新宿主不需要惰性解析器 */ },
+    forget(agent) {
+      const current = live.get(agent)
+      current?.dispose?.()
+      live.delete(agent)
+    },
+    isRetired() { return false },
+    restore() {
+      for (const current of live.values()) current?.dispose?.()
+      live.clear()
+    },
+  }
+}
+
+/**
  * 把宿主的步级准入（`ToolsService.resolve`）包一层，按 agent 收窄可见工具。
  *
  * 为什么必须在这层：宿主 0.2.2 起 `SystemPrompt.assemble` 自己拼 `tools`
@@ -1619,7 +1706,7 @@ function installAdmissionGating(ctx) {
     // ① `agent/created` 那一刻算出来的名单可能早于工作区策略落盘 / 早于插件注册
     //    （2026-11-17 实测：会话创建 23 秒后策略文件才写好，第一步因此只拿到
     //    12 个全局默认工具，gitea 全部缺席，直到第二步才补进来）；
-    // ② 名单陈旧还会让同一步的「索引段落」与「声明」互相对不上——索引按实时
+    // ② 名单陈旧还会让同一步的「可发现目录」与「声明」互相对不上——目录按实时
     //    注册表算，声明却按旧名单裁。
     // 现算的代价只有一次读文件 + 一次 `schemas()`，每步一次，可忽略。
     if (agent !== undefined && !retired.has(agent) && resolver !== undefined) {
@@ -1772,14 +1859,15 @@ function serializePolicy(scope, value) {
 }
 
 /**
- * 按预算打包索引行。
+ * 按预算打包目录行。
  * @param rows - `[{ name, summary }]`。
- * @param budget - 留给索引行的字符预算。
+ * @param budget - 留给目录行的字符预算。
  * @param withSummary - 是否带一句话摘要；`false` 时只写名字。
- * @returns `{ lines, omitted }`。
+ * @returns `{ lines, chosen, omitted }`；`chosen` 与 `lines` 一一对应。
  */
 function packRows(rows, budget, withSummary) {
   const lines = []
+  const chosen = []
   let used = 0
   let omitted = 0
   for (const row of rows) {
@@ -1789,9 +1877,10 @@ function packRows(rows, budget, withSummary) {
       continue
     }
     lines.push(line)
+    chosen.push(row)
     used += line.length + 1
   }
-  return { lines, omitted }
+  return { lines, chosen, omitted }
 }
 
 /**
