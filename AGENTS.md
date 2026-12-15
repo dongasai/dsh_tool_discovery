@@ -396,14 +396,14 @@ ln -s <本仓绝对路径> node_modules/@dongasai/dsh-tool-discovery
 
 ---
 
-## 发布（npm）
+## 发布（npm + GitHub Release）
 
 发布分两步：首次手动，之后交给 GitHub Actions。
 
 - **已完成**：`0.3.4` 于 2026-12-15 手动发布（`npm publish`，无 provenance）；Trusted Publisher 已登记（github / `publish.yml` / `dongasai/dsh_tool_discovery` / permissions `publish, stage publish`，id `bea49d6d-dc77-4d23-a491-d05d2becca8b`）。
 - **以后发版**：改 `package.json` 版本 → commit → 打同名 tag（`vX.Y.Z`）→ push。
   [.github/workflows/publish.yml](.github/workflows/publish.yml) 会校验 tag 与版本一致、
-  跑完全部探针、再用 OIDC `npm publish --provenance`。不需要 `NPM_TOKEN`，也不需要每次输 OTP。
+  跑完全部探针、用 OIDC `npm publish --provenance`，再创建 GitHub Release。不需要 `NPM_TOKEN`，也不需要每次输 OTP。
 - 首次登记用的命令（留档）：
   `npm trust github @dongasai/dsh-tool-discovery --file publish.yml --repo dongasai/dsh_tool_discovery --allow-publish`；
   查状态 `npm trust list @dongasai/dsh-tool-discovery`。

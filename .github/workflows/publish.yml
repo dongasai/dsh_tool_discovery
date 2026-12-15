@@ -1,6 +1,6 @@
 name: publish
 
-# 推 v* tag 时发布 npm（Trusted Publishing / OIDC，无需 NPM_TOKEN）。
+# 推 v* tag 时发布 npm 并创建 GitHub Release（Trusted Publishing / OIDC，无需 NPM_TOKEN）。
 # 首次使用前：先在 npmjs.com 上把 0.3.4 手动发布一次，再执行
 #   npm trust github @dongasai/dsh-tool-discovery --file publish.yml \
 #     --repo dongasai/dsh_tool_discovery --allow-publish
@@ -11,12 +11,13 @@ on:
       - 'v*'
 
 permissions:
-  contents: read
+  contents: write
   id-token: write
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -41,5 +42,31 @@ jobs:
           node probe/client.mjs
           node probe/universe.mjs
 
+      - name: Check if version is already published
+        id: published
+        run: |
+          NAME=$(node -p 'require("./package.json").name')
+          VERSION=$(node -p 'require("./package.json").version')
+          if npm view "${NAME}@${VERSION}" version --registry https://registry.npmjs.org/ >/dev/null 2>&1; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish to npm
-        run: npm publish --provenance --access public
+        if: steps.published.outputs.already != 'true'
+        run: npm publish --provenance --access public --registry https://registry.npmjs.org/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME already exists; skipping"
+            exit 0
+          fi
+          FLAGS=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            FLAGS+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" "${FLAGS[@]}"
