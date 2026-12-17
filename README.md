@@ -32,7 +32,7 @@ DSH 默认把**所有已注册工具**的完整 schema 交给模型。工具一�
 
 **不提供什么**
 
-- 已发布到 npm：`dsh plugin --profile web add @dongasai/dsh-tool-discovery@0.3.5`。
+- 已发布到 npm：`dsh plugin --profile web add @dongasai/dsh-tool-discovery@0.3.6`。
 - 没有删除工具、改工具 schema 的能力；只决定「模型能不能看到 / 调用」。
 - 不修改 system prompt，也不额外占用 `runtime-context` 行。
 
@@ -55,11 +55,11 @@ DSH Web → 左侧栏**插件** → **添加插件** → 填入本仓库绝对�
 #### 方式二：命令行 · npm 或 git 源
 
 ```bash
-dsh plugin --profile web add @dongasai/dsh-tool-discovery@0.3.5
+dsh plugin --profile web add @dongasai/dsh-tool-discovery@0.3.6
 # 或 git 源，钉到同一个发布 tag
-dsh plugin --profile web add github:dongasai/dsh_tool_discovery#v0.3.5
+dsh plugin --profile web add github:dongasai/dsh_tool_discovery#v0.3.6
 # 或
-dsh plugin --profile web add git+https://github.com/dongasai/dsh_tool_discovery.git#v0.3.5
+dsh plugin --profile web add git+https://github.com/dongasai/dsh_tool_discovery.git#v0.3.6
 ```
 
 装进来的是**副本**，之后改本仓库代码不影响已装副本（想边改边用走方式三）。
@@ -77,7 +77,7 @@ dsh plugin --profile web add link:<本仓库绝对路径>
 1. `--profile` 必填，不写会报 `required option '--profile <name> not specified'`。
 2. 只加依赖、不把 `@dongasai/dsh-tool-discovery` 放进 profile 的 `dsh.profile.bundles`，等于「装了不挂载」。
 3. git spec 必须带 `github:` 或 `git+` 前缀；`git@github.com:...` 这种 scp 写法会被 pnpm 当路径，装出死链。
-4. 钉版本的 tag 必须真实存在；本仓库当前 tag 是 `v0.3.5`，对应 `package.json` 的 `0.3.5`。
+4. 钉版本的 tag 必须真实存在；本仓库当前 tag 是 `v0.3.6`，对应 `package.json` 的 `0.3.6`。
 
 ### 2. 首次配置
 
