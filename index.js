@@ -298,6 +298,27 @@ export function apply(ctx, config = {}) {
   }
 
   /**
+   * 取登记表里一个工作区的主目录。0.3.x 的 Workspace 直接带 `path`；0.4.0 起
+   * Workspace 不再带 path，主目录从它拥有的默认 environment 读。
+   * @param item - `workspaceRegistry.list()` 的条目。
+   * @returns 主目录路径，或 undefined。
+   */
+  function workspaceItemPath(item) {
+    if (typeof item?.path === 'string' && item.path !== '') return item.path
+    try {
+      const environments = ctx.workspaceRegistry?.environments
+      const environmentId = item?.defaultEnvironmentId
+      if (environmentId !== undefined && typeof environments?.mainDirectory === 'function') {
+        const path = environments.mainDirectory(environmentId)
+        return typeof path === 'string' && path !== '' ? path : undefined
+      }
+    } catch {
+      /* 环境表不可用（0.3.x）或记录缺环境时按读不到处理。 */
+    }
+    return undefined
+  }
+
+  /**
    * 解析一个 agent 的工作区目录：会话 header 的 cwd 直接当根，登记表只做校验兜底。
    * @param agent - 目标 agent，可为空（全局视图）。
    * @returns 规范化的工作区路径，或 `undefined`。
@@ -306,8 +327,8 @@ export function apply(ctx, config = {}) {
     const cwd = agent?.session?.header?.cwd
     if (typeof cwd !== 'string' || cwd === '') return undefined
     try {
-      const hit = ctx.workspaceRegistry.list().find((item) => item.path === cwd)
-      if (hit !== undefined) return hit.path
+      const hit = ctx.workspaceRegistry.list().find((item) => workspaceItemPath(item) === cwd)
+      if (hit !== undefined) return cwd
     } catch {
       /* 登记表不可用时退化成「按 cwd 找策略文件」。 */
     }
@@ -1222,7 +1243,11 @@ export function apply(ctx, config = {}) {
    */
   function listWorkspaces() {
     try {
-      return ctx.workspaceRegistry.list().map((item) => ({ id: String(item.id), path: item.path, title: item.title }))
+      return ctx.workspaceRegistry.list().map((item) => ({
+        id: String(item.id),
+        path: workspaceItemPath(item) ?? '',
+        title: item.title,
+      }))
     } catch {
       return []
     }

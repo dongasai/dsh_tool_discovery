@@ -187,6 +187,9 @@ graph TD
 全局策略两份来源：插件配置（`cordis.patch.yml` 的 `config`）打底，
 `$DSH_HOME/tool-discovery/global.json`（面板写入）覆盖它。工作区策略读 `<workspace>/.dsh/tool-policy.json`。
 工作区靠会话 `header.cwd` 解析，`workspaceRegistry.list()` 只做校验兜底；没有会话时只看全局层。
+DSH 0.4.0 起 Host 的 `Workspace` 不再带 `path`：登记表条目的主目录要从它拥有的默认 environment 取
+（`ctx.workspaceRegistry.environments.mainDirectory(item.defaultEnvironmentId)`）；插件里统一走
+`workspaceItemPath()`，0.3.x 仍优先读 `item.path`。
 
 ### 数据模型（磁盘）
 
